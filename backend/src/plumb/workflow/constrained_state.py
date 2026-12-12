@@ -1,0 +1,312 @@
+"""Read current blocking responsibilities without changing research or control state."""
+
+from plumb.kernel.external_input import (
+    SCOPE_CONTROLLER_CONFIG_OPTIONAL, pending_requests, work_external_input_scope,
+)
+from plumb.kernel.host_waits import pending_host_waits
+from plumb.kernel.runtime_prerequisites import pending_gap_requests
+from plumb.kernel.work_replacement import replacements
+
+
+def current_work(store, task_id, latest):
+    works = store.list_work_orders(task_id)
+    authors = {row.record.work_order_id: row.record for row in works}
+    successors = replacements(store, task_id)
+    corrections = {event['supersedes_review_work_order_id']: event['review_work_order_id']
+                   for event in store.list_events(task_id)
+                   if event.get('kind') == 'expert_exit_review_correction_requested'}
+    current, historical = [], []
+    for stored in works:
+        work = stored.record
+        author = authors.get(work.exit_review_for)
+        source_id = _author_source(store, author) if author else None
+        reviewed_id = work.exit_review_delivery or work.parent_delivery
+        changed = source_id and reviewed_id and source_id != reviewed_id
+        if not author or (author.work_order_id not in successors
+                          and work.exit_review_attempt == author.attempts and not changed
+                          and work.work_order_id not in corrections):
+            current.append(stored)
+            continue
+        historical.append({'work_order_id': work.work_order_id, 'status': work.status,
+            'source_work_order_id': author.work_order_id, 'source_attempt': work.exit_review_attempt,
+            'current_source_attempt': author.attempts, 'superseded_by': corrections.get(work.work_order_id),
+            'current_source_work_order_id': _successor(author.work_order_id, successors),
+            'reviewed_source_delivery_id': reviewed_id, 'current_source_delivery_id': source_id,
+            'reason': latest.get(work.work_order_id, {}).get('reason', work.wait_reason)})
+    return current, historical
+
+
+def _author_source(store, author):
+    deliveries = store.list_deliveries_for_work_order(author.work_order_id)
+    source = next((row for row in reversed(deliveries)
+                   if row.get('attempt', author.attempts) == author.attempts
+                   and row.get('disposition') in ('review_required', 'accepted')), None)
+    return (source.get('source_delivery_id') or source['delivery_id']) if source else None
+
+
+def continuation_state(store, task_id):
+    task = store.load_task(task_id).record
+    stopped = any(row.get('disposition') == 'stopped'
+                  for row in store.list_decisions(task_id, author='operator'))
+    base = {'automatic_resume': False, 'requires_operator_request': True,
+            'execution_rechecked_on_request': True}
+    if stopped or task.status == 'cancelled':
+        return {**base, 'action': 'new_task', 'command': None,
+                'reason': '任务已明确停止；原授权不可复用，需新建有授权的任务。'}
+    if task.status not in ('paused', 'pausing', 'blocked', 'cancelling'):
+        return {**base, 'action': 'unavailable', 'command': None,
+                'reason': f'当前任务状态为 {task.status}；此快照不授予继续执行权限。'}
+    cleanup = _cleanup_refs(store, task_id)
+    if cleanup or task.status in ('pausing', 'cancelling'):
+        return {**base, 'action': 'cleanup_required', 'command': None, 'condition_refs': cleanup,
+                'reason': '先由现有恢复入口核对执行归属与清理；确认后仍需明确请求继续。'}
+    if task.status in ('paused', 'blocked'):
+        return {**base, 'action': 'request_continue', 'command': '/continue',
+                'reason': '补齐对应条件后可明确请求 /continue；宿主将重新核对授权、材料和清理门。'}
+
+
+def _cleanup_refs(store, task_id):
+    sessions = [row.record.session_id for row in store.list_inflight_sessions()
+                if row.record.task_id == task_id]
+    resources = [identifier for identifier, row, _ in
+                 store._repo.list_collection('application_resources', task_id=task_id)
+                 if not row.get('cleanup_confirmed', False)]
+    operations = [identifier for identifier, row, _ in
+                  store._repo.list_collection('lab_operations', task_id=task_id)
+                  if not row.get('cleanup_confirmed', False)]
+    return {key: value for key, value in (
+        ('session_ids', sessions), ('application_resource_ids', resources),
+        ('lab_operation_ids', operations)) if value}
+
+
+def blocking_state(store, task_id):
+    latest = store.latest_deliveries_for_task(task_id)
+    works, reviews = current_work(store, task_id, latest)
+    successors = replacements(store, task_id)
+    current = {row.record.work_order_id: row.record for row in works
+               if row.record.work_order_id not in successors
+               and row.record.status not in ('completed', 'cancelled', 'skipped')}
+    blockers = _prerequisites(store, task_id, current)
+    blockers.extend(_external(store, task_id, current, blockers))
+    blockers.extend(_runtime(store, task_id, current))
+    blockers.extend(_host_waits(store, task_id, current))
+    blockers.extend(_work_reason(store, work, latest.get(identifier)) for identifier, work in current.items()
+                    if _needs_work_reason(work, blockers))
+    continuation = continuation_state(store, task_id)
+    blockers.extend(_control(store, task_id, continuation))
+    history = [{'work_order_id': row.record.work_order_id, 'status': row.record.status,
+                'reason': row.record.wait_reason, 'superseded_by': successors[row.record.work_order_id],
+                'current_work_order_id': _successor(row.record.work_order_id, successors)}
+               for row in works if row.record.work_order_id in successors]
+    required = [row['resume_condition'] for row in blockers if row['required'] and row['resume_condition']]
+    task = store.load_task(task_id)
+    return {'task_status': task.record.status, 'task_revision': task.revision,
+            'source_refs': _source_refs(store, task_id, latest),
+            'current_blockers': blockers, 'historical_work': history, 'historical_reviews': reviews,
+            'report_publication': report_publication_state(store, task_id),
+            'resume_conditions': list(dict.fromkeys(required)), 'continuation': continuation,
+            'resume_command': continuation['command']}
+
+
+def _source_refs(store, task_id, latest):
+    from plumb.kernel.port_publication import current_dag_epoch
+
+    # New accepted results can change the files while leaving every blocking reason unchanged.
+    # Read durable identities and revisions; publishing the snapshot never changes this basis.
+    collections = ('work_orders', 'port_packets', 'vuln_ledger', 'sessions',
+                   'lab_operations', 'application_resources', 'decisions')
+    refs = {name: sorted([identifier, revision] for identifier, _, revision in
+                        store._repo.list_collection(name, task_id=task_id)) for name in collections}
+    refs['deliveries'] = sorted([work_id, row['delivery_id']] for work_id, row in latest.items())
+    refs['dag_epoch'] = current_dag_epoch(store, task_id)
+    refs['final_output'] = sorted([identifier, revision] for identifier, _, revision in
+        store._repo.list_collection('events', task_id=task_id, kinds=('product_final_output',)))
+    return refs
+
+
+def _successor(identifier, successors):
+    while identifier in successors:
+        identifier = successors[identifier]
+    return identifier
+
+
+def _blocker(work_id, code, category, reason, owner, condition, *, refs=None, required=True):
+    return {'work_order_id': work_id, 'code': code, 'category': category, 'reason': reason,
+            'owner': owner, 'resume_condition': condition, 'condition_refs': refs or {},
+            'required': required}
+
+
+def _prerequisites(store, task_id, works):
+    from plumb.persistence.environment_state import prerequisite_current
+    from plumb.workflow.prerequisites import _is_optional_degraded_tool_blocker
+
+    result = []
+    for identifier, row, _ in store._repo.list_collection('prerequisite_requests', task_id=task_id):
+        work_id = row.get('consumer_work_order_id', '')
+        if row.get('superseded_by') or work_id and work_id not in works:
+            continue
+        stale = not prerequisite_current(store, row)
+        if (row['status'] == 'satisfied' and not stale
+                or row['status'] == 'stale' and row.get('blocker_code') == 'capability_provisioned'):
+            continue
+        optional = (_is_optional_degraded_tool_blocker(row, works[work_id]) if work_id else
+                    row.get('optional_for_degraded_progress') is True)
+        owner = 'controller_config_admin' if optional or row.get('blocker_scope') == 'controller_config' else 'upstream_work_owner'
+        code = 'input_changed' if stale else row.get('blocker_code') or 'prerequisite_' + row['status']
+        condition = ('材料或环境已变化，由前置责任方重新取得绑定观测。' if stale else
+                     row.get('resume_condition') or '由前置责任方补齐原工单要求的材料或观测。')
+        result.append(_blocker(work_id, code,
+            'controller_config_optional' if optional else 'prerequisite',
+            row.get('reason') or row.get('resume_condition', ''), owner,
+            condition,
+            refs={'request_id': row.get('request_id', identifier),
+                  'producer_work_order_id': row.get('producer_work_order_id', ''),
+                  'action_kind': row.get('action_kind', '')}, required=not optional))
+    return result
+
+
+def _needs_work_reason(work, blockers):
+    if not work.waiting_for and work.status not in ('blocked', 'failed', 'paused'):
+        return False
+    rows = [row for row in blockers if row['work_order_id'] == work.work_order_id]
+    represented = {'external_input': 'external_input', 'runtime_prerequisite_gap': 'runtime_prerequisite',
+                   'host_control': 'host_control'}
+    if work.waiting_for in represented:
+        category = represented[work.waiting_for]
+        return not any(row['code'] == category or row['category'] == category for row in rows)
+    if work.waiting_for in ('prerequisite', 'prerequisite_blocked', 'dependency', 'dependency_blocked'):
+        return not rows
+    if work.waiting_for in ('', 'blocked'):
+        return not rows
+    # An optional tool request cannot hide a separate current material or protocol failure.
+    return True
+
+
+def _external(store, task_id, works, prerequisites):
+    result = []
+    conditions = {row['condition_refs']['request_id']: row['resume_condition'] for row in prerequisites}
+    for work_id, event in sorted(pending_requests(store, task_id).items()):
+        if work_id not in works:
+            continue
+        scope = work_external_input_scope(store, task_id, work_id)
+        optional = scope['dependency_scope'] == SCOPE_CONTROLLER_CONFIG_OPTIONAL
+        requests = event.get('requests') or ()
+        reason = '；'.join(f"{row['reason']}（需要：{row['required_input']}）" for row in requests)
+        reason = reason or event.get('reason') or works[work_id].wait_reason
+        linked = scope.get('linked_prerequisite_ids') or ()
+        condition = '；'.join(dict.fromkeys([
+            *(conditions[key] for key in linked if key in conditions),
+            *(row['required_input'] for row in requests),
+        ])) or reason
+        if optional and not condition and scope.get('missing_controller_tools'):
+            condition = '配置 ' + ', '.join('preparation_tools.' + tool for tool in scope['missing_controller_tools'])
+        result.append(_blocker(work_id, 'external_input', scope['dependency_scope'], reason,
+            'controller_config_admin' if optional else 'operator_external_input', condition,
+            refs={'request_id': event.get('request_id', ''), 'linked_prerequisite_ids': list(linked)},
+            required=not optional))
+    return result
+
+
+def _runtime(store, task_id, works):
+    result = []
+    for work_id, event in pending_gap_requests(store, task_id).items():
+        if work_id not in works:
+            continue
+        for gap in event.get('gaps', ()):
+            result.append(_blocker(work_id, gap['condition_kind'], 'runtime_prerequisite',
+                event.get('reason') or gap.get('observed_state', ''),
+                gap.get('suggested_owner_expert_id') or 'lead_research',
+                (event.get('reason', '') + '；解除条件：' + gap['minimum_unlock_condition']).lstrip('；'),
+                refs={'request_id': event['request_id'], 'gap_id': gap['gap_id'],
+                      'target_instance_ref': gap.get('target_instance_ref', ''),
+                      'evidence_refs': list(gap.get('evidence_refs', ())) }))
+    return result
+
+
+def _host_waits(store, task_id, works):
+    from plumb.kernel.host_refusals import refusal_for
+
+    result = []
+    for work_id, event in pending_host_waits(store, task_id).items():
+        if work_id not in works:
+            continue
+        for request in event['requests']:
+            refusal = refusal_for(store, task_id, request['refusal_id'])
+            result.append(_blocker(work_id, refusal['code'], 'host_control', refusal['reason'],
+                refusal['owner'], '宿主解除回执指明的条件后，按原合同重新核对准入。',
+                refs={'refusal_id': request['refusal_id'], **refusal['condition_refs']}))
+    return result
+
+
+def _work_reason(store, work, delivery):
+    from plumb.kernel.material_input_state import current_input_blocker
+
+    if material := current_input_blocker(store, work):
+        return {'work_order_id': work.work_order_id, 'required': True, **material}
+    if delivery and delivery.get('attempt', work.attempts) != work.attempts:
+        delivery = None
+    reason = work.wait_reason or (delivery or {}).get('reason') or '当前工单尚未完成原验收。'
+    code = work.waiting_for or work.status
+    category, owner, condition = _work_condition(work, code)
+    return _blocker(work.work_order_id, code, category, reason, owner, condition,
+        refs={'attempt': work.attempts, 'waiting_for': work.waiting_for,
+              'upstream_work_order_ids': list(work.depends_on)})
+
+
+def _work_condition(work, code):
+    if code in ('static_materials_unavailable', 'material_inputs_unavailable'):
+        return ('material_contract', 'host_material_binding',
+                '宿主按原材料合同核对可用来源；材料条件变化后重新评估当前工单，不以新工单重置同一故障。')
+    if code in ('format_repair', 'format_blocked', 'exit_review_format_blocked', 'host_control'):
+        return ('control_protocol', 'host_coordinator', '宿主修复当前协议或控制条件，保留原合同与审核责任。')
+    if code in ('dependency', 'dependency_blocked', 'prerequisite_blocked', 'exit_gate_review'):
+        return ('upstream_responsibility', 'upstream_work_owner', '等待所绑定的上游或精确独审责任结算。')
+    if code in ('lab_cleanup', 'cleanup_pending'):
+        return ('execution_cleanup', 'host_coordinator', '按执行归属核对清理回执，确认后重新核对准入。')
+    if code == 'paused':
+        return ('operator_control', 'operator', '用户明确请求继续后，按原合同重新核对准入。')
+    return ('research_unresolved', work.expert_id, '由当前研究责任方说明原标准的未决条件与下一步；未执行不算阴性。')
+
+
+def _control(store, task_id, continuation):
+    from plumb.workflow.conductor.planning_status import blocked_problem
+
+    task = store.load_task(task_id).record
+    result = []
+    problem = blocked_problem(store, task_id)
+    if problem and task.status != 'completed':
+        result.append(_blocker('', problem['failure_kind'], 'control_protocol',
+            'Lead 规划阻塞：' + problem['reason'], 'host_coordinator',
+            'Lead 规划阻塞：' + problem['reason'] + '；宿主修复协议后按原准入重新评估。',
+            refs={'planning_problem': problem}))
+    if task.status in ('paused', 'pausing', 'cancelled', 'cancelling'):
+        result.append(_blocker('', 'task_' + task.status, 'operator_control',
+            '任务控制状态：' + task.status, 'operator', continuation['reason']))
+    if continuation['action'] == 'cleanup_required':
+        result.append(_blocker('', 'cleanup_unconfirmed', 'execution_cleanup', continuation['reason'],
+            'host_coordinator', '核对所列执行归属及清理回执，未知清理保持阻塞。',
+            refs=continuation.get('condition_refs')))
+    if task.status == 'blocked' and not problem:
+        decisions = [row for row in store.list_decisions(task_id, author='kernel')
+                     if row.get('disposition') == 'blocked' and not row.get('work_order_id') and row.get('reason')]
+        if decisions:
+            result.append(_blocker('', 'task_blocked', 'task_control', decisions[-1]['reason'],
+                'host_coordinator', '按当前阻塞原因重新核对研究与交付责任；事实快照不解除执行门。'))
+    publication = report_publication_state(store, task_id)
+    if publication.get('status') == 'failed':
+        result.append(_blocker('', 'report_publication_failed', 'delivery_publication', publication['reason'],
+            'host_coordinator', '宿主修复文件发布并按原来源重试；报告与原 Goal 的验收结论不因此改写。',
+            refs=publication))
+    return result
+
+
+def report_publication_state(store, task_id):
+    events = store.list_events(task_id, kinds=(
+        'research_report_publication_failed', 'research_report_publication_succeeded'))
+    if not events:
+        return {'status': 'unobserved'}
+    event = events[-1]
+    return {'status': 'failed' if event['kind'].endswith('_failed') else 'published',
+            **{key: event[key] for key in ('reason', 'error_type', 'recovered_failure_id',
+                                         'original_goal_settlement_unchanged')
+               if key in event}}

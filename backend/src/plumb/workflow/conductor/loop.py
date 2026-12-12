@@ -1,0 +1,1436 @@
+"""Adaptive plan/propose/gate loop; execution remains owned by KernelLoop.
+
+A Lead plan is a proposal, never execution authority. The kernel checks scope and
+original acceptance before materializing work. Each planning round gets a fresh
+brief; observed results fence convergence and stop decisions. Injected executors
+also permit deterministic controlled acceptance without starting real research.
+"""
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+
+from plumb.contracts.provider_error import (
+    ERROR_KIND_QUOTA_EXHAUSTED,
+    QUOTA_MIN_PROBE_WINDOW_S,
+    is_quota_exhausted,
+    parse_quota_reset_timestamp,
+    quota_exhausted_failure,
+    rate_limit_failure,
+)
+from plumb.persistence.provider_cooldown import quota_circuit_status, record_quota_exhaustion
+from plumb.persistence.task_owner import task_owner
+from plumb.kernel.research_contract import enabled
+from plumb.kernel.host_waits import resolve_plan_waits
+from plumb.workflow.conductor.impact import dispatch_guard, current_inputs, hard_wait
+from plumb.workflow.conductor.lead_execution import complete_lead
+
+from plumb.contracts.plan import Plan
+from plumb.contracts.deployment_compatibility import preparation_phase
+from plumb.contracts.deployment_policy import lead_managed
+from plumb.kernel import statuses
+from plumb.kernel.delivery_record import archived_raw_events
+from plumb.kernel.ledger import BudgetLedger
+from plumb.kernel.execution import execution_block_reason, finish_stopped_task
+from plumb.kernel.records import Session, WorkOrder
+from plumb.kernel.store import Stored
+from plumb.workflow.conductor.material_index import (
+    lead_material_index_plan_problem, publish_lead_material_index,
+    static_baseline_gap, block_material_gap, dispatch_material_batch,
+)
+from plumb.kernel.exit_review import settle_exit_reviews
+from plumb.kernel.scheduling import refresh_dependencies
+from plumb.kernel.admission import record_demand
+from plumb.kernel.agents import prepare_agent
+from plumb.kernel.runtime_failures import retry_state, claim_retry
+from plumb.kernel.provider_cooldown import record_success
+from plumb.workflow.conductor import gate
+from plumb.workflow.conductor import goal as goal_mode
+from plumb.workflow.conductor.capability_admission import capability_problem, block_capability
+from plumb.workflow.conductor.lab_admission import before_planning
+from plumb.workflow.conductor.convergence import is_converged, is_loop_halted
+from plumb.workflow.conductor.lead_context import has_unplanned_notes, operator_notes
+from plumb.workflow.conductor.plan_results import (
+    latest_plan, work_results, result_inputs, observed_inputs, record_plan_event,
+)
+from plumb.workflow.conductor.supervision import supervise_active
+from plumb.workflow.conductor.review_dispatch import review_before_plan
+from plumb.workflow.conductor.lead_taskpack import CONDUCTOR_EXPERT_ID
+from plumb.workflow.conductor.work_reuse import gate_reuse, inherit_reuse
+from plumb.workflow.conductor.lead_format import (
+    lead_format_block, lead_session_fields, judge_lead_format, latest_lead_format,
+    blocked_input_review, reject_input_assessment,
+)
+from plumb.workflow.environment import ensure_preparation, gate_environment, constrain_stop
+from plumb.contracts.environment import environment_for
+from plumb.kernel.environment_dispatch import dispatch_ready
+from plumb.kernel.format_recovery import local_format_continuation_pending
+from plumb.persistence.leader_inputs import list_leader_inputs
+from plumb.kernel.dialogue_admission import input_wait_reason, input_snapshot
+from plumb.persistence.conversation_messages import pending_messages
+from plumb.workflow.conductor.external_input import resolution_problem, apply_resolutions
+from plumb.workflow.conductor.repair_resolution import (
+    repair_resolution_problem, apply_repair_resolutions, unassociated_repair_reason,
+)
+from plumb.kernel.runtime_prerequisites import apply_gap_assignments, gap_assignment_problem
+from plumb.workflow.conductor.plan_correction import (
+    MAX_PLAN_CORRECTIONS, correction_pending, claim_correction, record_correction,
+    correction_block_reason, record_plan_problem, release_running_correction,
+)
+from plumb.persistence.supervision import report_inputs
+from plumb.workflow.conductor.planning_status import (
+    clear_problem, consume_retry, record_problem, remember_outcome, retry_requested,
+)
+from plumb.workflow.conductor.planning_wait import wait_for_current_problem
+from plumb.workflow.conductor.tool_protocol_recovery import claim_ledger
+
+# Lead owns the same lease, inherited execution lock and accounting boundary as an expert.
+LEAD_ROLE = 'lead'
+
+# How many dispatch rounds run before the Lead is restarted (docs/02 §7 ``lead_every`` = 4 rounds).
+DEFAULT_LEAD_EVERY = 4
+DEFAULT_SUPERVISION_INTERVAL_S = 30.0
+_LEAD_EXEC_RETRY_COLLECTION = 'lead_execution_retries'
+_NON_REARMABLE_LEAD_ERROR_KINDS = frozenset({
+    'provider_rate_limit',
+    ERROR_KIND_QUOTA_EXHAUSTED,
+    'repository_busy',
+    'executor_config_invalid',
+    'executor_capability_unsupported',
+    'input_limit',
+    'repeated_invalid_tool_arguments',
+    'repeated_tool_protocol_failure',
+})
+
+@dataclass(frozen=True, slots=True)
+class PlanRoundResult:
+    """What one planning round did — the handle the service/test asserts against."""
+
+    lead_session_id: str
+    verdicts: tuple[gate.ProposalVerdict, ...] = field(default_factory=tuple)
+    materialized: tuple[str, ...] = field(default_factory=tuple)
+    reused: tuple[str, ...] = field(default_factory=tuple)
+    narrative: str = ''
+    stop_recommendation: bool = False
+    plan_rejected: bool = False
+    reason: str = ''
+    interrupted: bool = False
+    format_error: bool = False
+    waiting: bool = False
+    observed_completed: tuple[str, ...] = field(default_factory=tuple)
+    execution_failed: bool = False
+    input_assessments: tuple[dict, ...] = ()
+    review_only: bool = False
+    input_resolutions: tuple[dict, ...] = ()
+    repair_resolutions: tuple[dict, ...] = ()
+    gap_assignments: tuple[dict, ...] = ()
+    product_material_index_path: str = ''
+    product_material_index_entry_count: int = 0
+    action_errors: tuple[dict, ...] = ()
+
+    @property
+    def rejected(self) -> tuple[gate.ProposalVerdict, ...]:
+        return tuple(v for v in self.verdicts if v.disposition == gate.REJECTED)
+
+    def as_dict(self) -> dict:
+        return {
+            'lead_session_id': self.lead_session_id,
+            'materialized': list(self.materialized),
+            'reused': list(self.reused),
+            'rejected': [
+                {'profile_id': v.proposal.profile_id, 'reason': v.reason} for v in self.rejected
+            ],
+            'narrative': self.narrative,
+            'stop_recommendation': self.stop_recommendation,
+            'plan_rejected': self.plan_rejected,
+            'reason': self.reason,
+            'interrupted': self.interrupted,
+            'format_error': self.format_error,
+            'waiting': self.waiting,
+            'observed_completed': list(self.observed_completed),
+            'execution_failed': self.execution_failed,
+            'input_assessments': list(self.input_assessments),
+            'review_only': self.review_only,
+            'input_resolutions': list(self.input_resolutions),
+            'repair_resolutions': list(self.repair_resolutions),
+            'gap_assignments': list(self.gap_assignments),
+            'product_material_index_path': self.product_material_index_path,
+            'product_material_index_entry_count': self.product_material_index_entry_count,
+            'action_errors': list(self.action_errors),
+        }
+
+
+class ConductorLoop:
+    """The Regime-B planning loop: propose → gate → materialize, then reuse the kernel for dispatch."""
+
+    def __init__(
+        self,
+        *,
+        store,
+        executor,
+        kernel_loop,
+        ids,
+        mount,
+        product_id,
+        metering_store=None,
+        lead_every: int = DEFAULT_LEAD_EVERY,
+        supervision_interval_s: float = DEFAULT_SUPERVISION_INTERVAL_S,
+    ):
+        self._store = store
+        self._executor = executor
+        self._kernel = kernel_loop  # the dispatch half (reused, not reimplemented)
+        self._ids = ids  # SHARED with the kernel loop so dec/sess/wo/lead id spaces stay monotonic
+        self._mount = mount
+        self._product_id = product_id
+        self._metering = metering_store
+        self._lead_every = lead_every
+        self._supervision_interval_s = supervision_interval_s
+        self._supervision_last = {}
+        self._lead_runs = {}
+
+    def owned_task_ids(self):
+        return set(self._lead_runs)
+
+    def drain_leads(self, task_id):
+        # Shutdown first persists cancellation, then waits for the owner to settle its Lead.
+        if completion := self._lead_runs.get(task_id):
+            completion.wait()
+
+    # ---- one planning round (propose → gate → materialize) -----------------
+    def plan_round(self, task_id: str, *, research_inputs=(),
+                   research_stage='product:1:open_research', review_only=False) -> PlanRoundResult:
+        with task_owner(self._store, task_id):
+            outcome = self._plan_round_owned(task_id, research_inputs=research_inputs,
+                research_stage=research_stage, review_only=review_only)
+            with self._store.transaction() as store:
+                remember_outcome(store, self._ids, task_id, outcome, self._kernel._clock.now(), review_only=review_only)
+            return outcome
+
+    def _plan_round_owned(self, task_id, *, research_inputs=(),
+                          research_stage='product:1:open_research', review_only=False):
+        """Rework malformed planner output before treating it as a research decision."""
+        if pause_reason := self._check_and_pause_on_quota_exhaustion(task_id):
+            return PlanRoundResult('', reason=pause_reason, plan_rejected=True, interrupted=True)
+        if reason := execution_block_reason(self._store, task_id):
+            return PlanRoundResult('', reason=reason, plan_rejected=True, interrupted=True)
+        if reason := input_wait_reason(self._store, task_id):
+            return PlanRoundResult('', reason=reason, waiting=True)
+        if reason := before_planning(self, task_id, review_only=review_only,
+                                    immutable_inputs=bool(research_inputs)):
+            return PlanRoundResult('', reason=reason, plan_rejected=True, interrupted=True)
+        if error := capability_problem(self, self._store, task_id, review_only=review_only):
+            # A configuration fault stops new admission, not an already healthy expert.
+            if not review_only:
+                with self._store.transaction() as store:
+                    record_problem(store, self._ids, task_id, '', str(error), self._kernel._clock.now(),
+                                   kind='capability_failed')
+            block_capability(self, task_id, error)
+            return PlanRoundResult('', reason=str(error), plan_rejected=True,
+                                   execution_failed=True)
+        ensure_preparation(self._store, self._ids, task_id)
+        refresh_dependencies(self._store, task_id)
+        from plumb.kernel.format_recovery import MAX_REPAIRS
+
+        feedback = ''
+        max_exec_retries = 3
+        execution_retries = self._lead_retry_budget_load(task_id)
+        # Allow the initial reply plus the full persisted planning-correction, syntax-repair,
+        # and bounded Lead execution/timeout recovery budgets.
+        attempts = MAX_PLAN_CORRECTIONS + MAX_REPAIRS + max_exec_retries + 1
+        for attempt in range(1, attempts + 1):
+            state = latest_lead_format(self._store, task_id)
+            repairing = state and state['state'] in ('pending', 'running')
+            if not repairing and (reason := correction_block_reason(self._store, task_id)):
+                return PlanRoundResult('', reason=reason, plan_rejected=True)
+            if state := lead_format_block(self._store, task_id):
+                waiting = state['state'] == 'running'
+                if not waiting and not self._input_review_has_work(task_id):
+                    with self._store.transaction() as store:
+                        goal_mode._block_or_report(store, self._ids, task_id,
+                                                   self._kernel._evidence, state['reason'])
+                return PlanRoundResult('', reason=state['reason'], plan_rejected=not waiting, waiting=waiting)
+            allow_exec_retry = execution_retries < max_exec_retries and attempt < attempts
+            outcome = self._plan_attempt(task_id, research_inputs, research_stage,
+                                         feedback, not allow_exec_retry, review_only)
+            if outcome.interrupted:
+                return outcome
+            if outcome.execution_failed:
+                if pause_reason := self._check_and_pause_on_quota_exhaustion(
+                    task_id, session_id=outcome.lead_session_id, reason=outcome.reason,
+                ):
+                    return replace(outcome, reason=pause_reason, interrupted=True, waiting=False)
+                error_kind = self._lead_failure_error_kind(
+                    task_id, outcome.lead_session_id, outcome.reason,
+                )
+                if (
+                    error_kind not in _NON_REARMABLE_LEAD_ERROR_KINDS
+                    and not self._lead_failure_is_deterministic_startup(task_id, outcome.lead_session_id)
+                    and not outcome.waiting
+                    and not execution_block_reason(self._store, task_id)
+                    and allow_exec_retry
+                    and self._lead_cleanup_confirmed(task_id, outcome.lead_session_id)
+                ):
+                    execution_retries += 1
+                    self._lead_retry_budget_save(task_id, execution_retries)
+                    self._rearm_lead_execution_retry(
+                        task_id, outcome.lead_session_id, outcome.reason, execution_retries, max_exec_retries,
+                    )
+                    feedback = (
+                        f'Host Lead execution recovery: previous planning attempt '
+                        f'{outcome.lead_session_id or "lead"} stopped without final plan/v1 JSON '
+                        f'({outcome.reason}; retry {execution_retries}/{max_exec_retries}). '
+                        f'Emit a concise valid plan/v1 JSON object directly.'
+                    )
+                    continue
+                return outcome
+            if outcome.plan_rejected and not outcome.execution_failed and correction_pending(self._store, task_id):
+                feedback = ''
+                continue
+            if not outcome.format_error:
+                return outcome
+            feedback = outcome.reason
+        return outcome
+
+    def _plan_attempt(self, task_id, research_inputs, research_stage, feedback, final_attempt, review_only=False):
+        """Plan under the same admission, usage and cancellation rules as expert execution."""
+        if reason := execution_block_reason(self._store, task_id):
+            return PlanRoundResult(lead_session_id='', plan_rejected=True, reason=reason)
+        failure = retry_state(self._store, task_id)
+        if failure and not failure.get('resolved') and failure['retry_at'] is None:
+            return self._planning_fault(task_id, '', failure['reason'])
+        report = self._kernel.mount_report(task_id)
+        with self._store.transaction() as store:
+            record_demand(store, task_id, self._kernel.scheduling.provider_id,
+                          self._kernel._clock.now(), role='lead')
+            if reason := self._kernel.session_admission_reason(store, task_id, role=LEAD_ROLE):
+                return PlanRoundResult(lead_session_id='', reason=reason, waiting=True)
+            lead_session_id = self._open_lead_session(task_id, store, review_only=review_only)
+            if not store.load_session(lead_session_id).record.repair_of_session_id:
+                claim_correction(store, task_id, lead_session_id)
+            claim_retry(store, store.load_session(lead_session_id).record,
+                        tool_protocol=claim_ledger(store, task_id))
+        session = self._store.load_session(lead_session_id).record
+        with self._kernel.session_guard(None, session) as descriptor:
+            if self._store.load_session(lead_session_id).record.status != statuses.SESSION_RUNNING:
+                with self._store.transaction() as store:
+                    release_running_correction(store, task_id, lead_session_id)
+                return PlanRoundResult(lead_session_id, plan_rejected=True,
+                                       reason='Session recovered.', interrupted=True)
+            return self._complete_lead(report, task_id, lead_session_id, descriptor,
+                                        research_inputs, research_stage, feedback, final_attempt, review_only)
+
+    def _complete_lead(self, report, task_id, session_id, descriptor, research_inputs, research_stage,
+                       feedback, final_attempt, review_only=False):
+        return complete_lead(self, report, task_id, session_id, descriptor, research_inputs,
+                             research_stage, feedback, final_attempt, review_only)
+
+    def _input_review_has_work(self, task_id, *, store=None):
+        store = store or self._store
+        if enabled(store, task_id):
+            active = any(row.record.task_id == task_id for row in store.list_inflight_sessions())
+            return active or any(dispatch_ready(store, row.record)
+                and dispatch_guard(store, row.record, now=self._kernel._clock.now())
+                for row in store.list_pending_work_orders(task_id))
+        if not blocked_input_review(store, task_id):
+            return False
+        refresh_dependencies(store, task_id)
+        # Settlement and the new protocol block must be read through the same transaction.
+        active = any(row.record.task_id == task_id for row in store.list_inflight_sessions())
+        return active or any(dispatch_ready(store, row.record) for row in store.list_pending_work_orders(task_id))
+
+    def _lead_retry_budget_load(self, task_id: str) -> int:
+        recovery_count = len(self._store.list_events(task_id, kinds=('recovery',)))
+        loaded = self._store._repo.load(_LEAD_EXEC_RETRY_COLLECTION, task_id)
+        if retry_requested(self._store, task_id) or (
+            loaded is not None and int(loaded[0].get('recovery_count', 0)) != recovery_count
+        ):
+            if loaded is not None:
+                self._lead_retry_budget_save(task_id, 0)
+            return 0
+        return int(loaded[0].get('attempts', 0)) if loaded is not None else 0
+
+    def _lead_retry_budget_save(self, task_id: str, attempts: int, *, store=None) -> None:
+        def _write(tx) -> None:
+            recovery_count = len(tx.list_events(task_id, kinds=('recovery',)))
+            loaded = tx._repo.load(_LEAD_EXEC_RETRY_COLLECTION, task_id)
+            rev = loaded[1] if loaded is not None else 0
+            tx._repo.save(_LEAD_EXEC_RETRY_COLLECTION, task_id, {
+                'task_id': task_id,
+                'attempts': max(0, int(attempts)),
+                'recovery_count': recovery_count,
+            }, rev)
+
+        if store is not None:
+            _write(store)
+        else:
+            with self._store.transaction() as tx:
+                _write(tx)
+
+    def _lead_failure_error_kind(self, task_id: str, session_id: str, reason: str = '') -> str:
+        rec = None
+        if session_id:
+            loaded = self._store._repo.load('runtime_failures', session_id)
+            if loaded is not None and isinstance(loaded[0], dict):
+                rec = loaded[0]
+        if rec is None:
+            reason_l = str(reason or '').lower()
+            if is_quota_exhausted(reason):
+                return ERROR_KIND_QUOTA_EXHAUSTED
+            if 'repository is busy' in reason_l or 'database is locked' in reason_l:
+                return 'repository_busy'
+            state = retry_state(self._store, task_id)
+            if isinstance(state, dict) and (not session_id or state.get('session_id') == session_id):
+                rec = state
+        rec_dict = rec if isinstance(rec, dict) else {}
+        if quota_exhausted_failure(rec_dict) or is_quota_exhausted(reason, rec_dict):
+            return ERROR_KIND_QUOTA_EXHAUSTED
+        if rate_limit_failure(rec_dict) or rec_dict.get('error_kind') == 'provider_rate_limit':
+            return 'provider_rate_limit'
+        reason_l = str(reason or rec_dict.get('reason') or '').lower()
+        if (rec_dict.get('error_kind') == 'repository_busy'
+                or 'repository is busy' in reason_l
+                or 'database is locked' in reason_l):
+            return 'repository_busy'
+        return str(rec_dict.get('error_kind') or 'executor_error')
+
+    def _check_and_pause_on_quota_exhaustion(
+        self, task_id: str, *, session_id: str = '', reason: str = '',
+    ) -> str | None:
+        """Detect hard daily/account quota exhaustion, open the circuit-breaker, and auto-pause."""
+        now = self._kernel._clock.now()
+        default_provider = self._kernel.scheduling.provider_id
+        handled_sessions = {
+            ev.get('source_session_id')
+            for ev in self._store.list_events(task_id, kinds=('provider_quota_paused',))
+            if ev.get('source_session_id')
+        }
+
+        detected_reason = ''
+        detected_provider = default_provider
+        detected_session = ''
+        detected_until = None
+
+        if session_id or reason:
+            loaded_fail = self._store._repo.load('runtime_failures', session_id) if session_id else None
+            fail_rec = loaded_fail[0] if (loaded_fail and isinstance(loaded_fail[0], dict)) else {}
+            if (not session_id or session_id not in handled_sessions) and (
+                quota_exhausted_failure(fail_rec) or is_quota_exhausted(reason, fail_rec)
+            ):
+                detected_reason = str(reason or fail_rec.get('reason') or '')
+                detected_provider = str(fail_rec.get('provider_id') or default_provider)
+                detected_session = session_id or str(fail_rec.get('session_id') or '')
+                if isinstance(fail_rec.get('quota_exhausted_until'), (int, float)) and fail_rec['quota_exhausted_until'] > 0:
+                    detected_until = float(fail_rec['quota_exhausted_until'])
+
+        if not detected_reason:
+            for _key, row, _rev in self._store._repo.list_collection('runtime_retry_state', task_id=task_id):
+                if not isinstance(row, dict):
+                    continue
+                if row.get('resolved') or row.get('retry_at') is not None or row.get('active_session_id') is not None:
+                    continue
+                row_sid = str(row.get('session_id') or '')
+                if row_sid and row_sid in handled_sessions:
+                    continue
+                if quota_exhausted_failure(row):
+                    detected_reason = str(row.get('reason') or '')
+                    detected_provider = str(row.get('provider_id') or default_provider)
+                    detected_session = row_sid
+                    if isinstance(row.get('quota_exhausted_until'), (int, float)) and row['quota_exhausted_until'] > 0:
+                        detected_until = float(row['quota_exhausted_until'])
+                    break
+
+        if not detected_reason:
+            circuit = quota_circuit_status(self._store, default_provider, now)
+            if circuit is not None:
+                detected_reason = circuit['quota_reason'] or 'Provider daily/account quota exhausted.'
+                detected_provider = circuit['provider_id']
+                detected_until = circuit['quota_exhausted_until']
+
+        if not detected_reason:
+            return None
+
+        if detected_until is None:
+            parsed = parse_quota_reset_timestamp(detected_reason, now)
+            detected_until = parsed if parsed is not None else (float(now) + QUOTA_MIN_PROBE_WINDOW_S)
+
+        try:
+            reset_str = datetime.fromtimestamp(detected_until).strftime('%Y-%m-%d %H:%M:%S')
+        except (OverflowError, OSError, ValueError):
+            reset_str = f'{detected_until:.0f}'
+        pause_reason = (
+            f'模型服务商 ({detected_provider}) 配额已耗尽，任务已自动暂停'
+            f'（预计重置/可探测时间：{reset_str}；原因：{detected_reason[:240]}）。'
+            f'请待配额重置或切换模型服务商后执行 /continue 恢复。'
+        )
+        from plumb.kernel.pause import pause_request
+        from plumb.service.environment_hold_settlement import reconcile_holds
+
+        invalidate_cache = getattr(self._kernel, '_invalidate_cancel_cache', None)
+        if callable(invalidate_cache):
+            invalidate_cache(task_id)
+        with self._store.transaction() as store:
+            record_quota_exhaustion(
+                store,
+                detected_provider,
+                now=now,
+                until=detected_until,
+                reason=detected_reason,
+            )
+            loaded_task = store.load_task(task_id)
+            if loaded_task is not None and loaded_task.record.status == statuses.RUNNING:
+                store.save_task(Stored(loaded_task.record.with_status(statuses.PAUSING), loaded_task.revision))
+                for row in store.list_work_orders(task_id):
+                    if row.record.status in (statuses.PENDING, statuses.WAITING):
+                        store.save_work_order(Stored(row.record.with_status(statuses.PAUSED), row.revision))
+                finish_stopped_task(store, task_id)
+                reconcile_holds(store, self._ids, task_id)
+                store.append_decision(self._ids.mint('dec'), pause_request(
+                    task_id,
+                    'provider_quota_exhausted',
+                    now,
+                    error_type=ERROR_KIND_QUOTA_EXHAUSTED,
+                    reason=pause_reason,
+                    session_id=detected_session,
+                    failure_id=detected_session,
+                    extra={'quota_exhausted_until': detected_until},
+                ))
+                store.append_event(self._ids.mint('evt'), {
+                    'kind': 'provider_quota_paused',
+                    'task_id': task_id,
+                    'provider_id': detected_provider,
+                    'source_session_id': detected_session,
+                    'quota_exhausted_until': detected_until,
+                    'reason': pause_reason,
+                    'recorded_at': now,
+                    'simulation': True,
+                })
+        return pause_reason
+
+    def _lead_failure_is_deterministic_startup(self, task_id: str, session_id: str) -> bool:
+        body = None
+        if session_id:
+            loaded = self._store._repo.load('runtime_failures', session_id)
+            if loaded and isinstance(loaded[0], dict):
+                body = loaded[0]
+        if body is None:
+            state = retry_state(self._store, task_id)
+            if isinstance(state, dict):
+                body = state
+        if not isinstance(body, dict):
+            return False
+        if body.get('error_kind') in _NON_REARMABLE_LEAD_ERROR_KINDS:
+            return True
+        phase = body.get('phase')
+        if (phase in ('spawn', 'initialize', 'preparation', 'pre_start')
+                and body.get('turn_start_attempted') is False
+                and body.get('retryable_startup') is False):
+            return True
+        return False
+
+    def _lead_cleanup_confirmed(self, task_id: str, session_id: str) -> bool:
+        if not session_id:
+            return False
+        from plumb.persistence.session_runtime import SessionRuntime
+
+        loaded_fail = self._store._repo.load('runtime_failures', session_id)
+        if loaded_fail and loaded_fail[0].get('cleanup_confirmed') is False:
+            return False
+        receipt = SessionRuntime(self._kernel._evidence, task_id, session_id).cleanup_receipt()
+        return bool(receipt.get('cleanup_confirmed'))
+
+    def _rearm_lead_execution_retry(
+        self, task_id: str, session_id: str, reason: str, retry_no: int, max_retries: int,
+    ) -> None:
+        from plumb.kernel.runtime_failures import _retire_poisoned_thread, rearm_retry
+
+        now = self._kernel._clock.now()
+        with self._store.transaction() as store:
+            loaded_sess = store.load_session(session_id) if session_id else None
+            if loaded_sess is not None:
+                _retire_poisoned_thread(store, loaded_sess.record, reason='lead_execution_retry')
+            state = retry_state(store, task_id)
+            if state and not state.get('resolved') and state.get('retry_at') is None:
+                rearm_retry(store, task_id, None, now)
+            release_running_correction(store, task_id, session_id)
+            clear_problem(
+                store, self._ids, task_id, now,
+                reason='Retrying Lead execution on a fresh clean thread.',
+            )
+            store.append_event(self._ids.mint('evt'), {
+                'kind': 'lead_execution_retry_scheduled',
+                'task_id': task_id,
+                'source_session_id': session_id,
+                'reason': reason,
+                'retry_attempt': retry_no,
+                'max_retries': max_retries,
+                'recorded_at': now,
+                'simulation': True,
+            })
+
+    def _planning_fault(self, task_id, session_id, reason, *, allow_block=True):
+        from plumb.workflow.conductor.tool_protocol_recovery import protocol_failure, recover_protocol
+
+        if session_id:
+            with self._store.transaction() as store:
+                release_running_correction(store, task_id, session_id)
+        if pause_reason := self._check_and_pause_on_quota_exhaustion(
+            task_id, session_id=session_id, reason=reason,
+        ):
+            return PlanRoundResult(session_id, reason=pause_reason, waiting=False,
+                                   plan_rejected=True, interrupted=True, execution_failed=True)
+        with self._store.transaction() as store:
+            recover_protocol(store, self._ids, task_id, self._kernel._clock.now())
+        failure = retry_state(self._store, task_id)
+        protocol = protocol_failure(self._store, task_id)
+        session_id = session_id or (protocol['session_id'] if protocol else '')
+        interrupted = bool(execution_block_reason(self._store, task_id))
+        waiting = bool(not interrupted and (input_wait_reason(self._store, task_id)
+                       or failure and failure['retry_at'] is not None))
+        if not waiting and not interrupted and protocol and allow_block:
+            with self._store.transaction() as store:
+                record_problem(store, self._ids, task_id, failure['session_id'], reason,
+                               self._kernel._clock.now(), kind='tool_protocol_failed')
+        available = self._has_pending(task_id) or self._kernel.has_active(task_id)
+        if enabled(self._store, task_id):
+            available = self._input_review_has_work(task_id)
+        if not waiting and not interrupted and not available and allow_block:
+            with self._store.transaction() as store:
+                record_problem(store, self._ids, task_id, session_id, reason,
+                               self._kernel._clock.now(), kind='execution_failed')
+                goal_mode._block_or_report(store, self._ids, task_id, self._kernel._evidence, reason)
+        return PlanRoundResult(session_id, reason=reason, waiting=waiting,
+                               plan_rejected=not waiting, interrupted=interrupted, execution_failed=True)
+
+    def _commit_plan(self, store, task_id, session_id, result, report, reason, research_inputs=(),
+                     research_stage='product:1:open_research', note_count=0, environment_generation=None,
+                     input_ids=(), review_only=False, observed_results=None, dialogue_snapshot=None, *,
+                     allow_block=True):
+        task_stopped = execution_block_reason(store, task_id) or (None if reason == 'timeout' else reason)
+        if task_stopped:
+            return self._reject_plan(store, task_id, session_id, task_stopped, result, interrupted=True)
+        if result.stop_reason == 'timeout':
+            timeout_msg = (
+                'Lead turn timed out after producing archived final text past deadline; '
+                'late output was not admitted as plan/v1 JSON.'
+                if getattr(result, 'final_text', None)
+                else 'Lead turn timed out before producing final plan/v1 JSON.'
+            )
+            return self._reject_plan(
+                store, task_id, session_id,
+                timeout_msg,
+                result, interrupted=False, execution_failed=True, record_status=allow_block,
+            )
+        if result.stop_reason:
+            return self._reject_plan(store, task_id, session_id, result.stop_reason, result, interrupted=True)
+        if (input_wait_reason(store, task_id)
+                or dialogue_snapshot is not None and dialogue_snapshot != input_snapshot(store, task_id)):
+            return self._defer_for_dialogue(store, task_id, session_id)
+        if isinstance(result.output, dict) and result.output.get('findings'):
+            from plumb.kernel.format_recovery import finish_format
+
+            problem = self._lead_overstep(result.output)
+            finish_format(store, store.load_session(session_id).record, content_problem=problem)
+            return self._reject_planning_content(store, task_id, session_id, problem, result,
+                                                  note_count, input_ids, review_only)
+        session = store.load_session(session_id).record
+        if failure := judge_lead_format(store, self._kernel._evidence, session, result,
+                                       note_count=note_count, input_ids=input_ids, review_only=review_only):
+            if failure.get('replan'):
+                return self._reject_correctable_plan(store, task_id, session_id, failure['reason'], result,
+                    observed_results, note_count, input_ids, review_only, failure['diagnostics'])
+            return self._reject_plan(store, task_id, session_id, failure['reason'], result,
+                                     format_error=failure['format_error'])
+        overstep = result.output_error or self._lead_overstep(result.output)
+        if overstep:
+            return self._reject_planning_content(store, task_id, session_id, overstep, result,
+                                                  note_count, input_ids, review_only)
+        plan, problem = self._read_plan(store, task_id, result.output, input_ids, review_only,
+                                        immutable_inputs=bool(research_inputs), results=observed_results,
+                                        research_stage=research_stage,
+                                        evidence=getattr(self._kernel, '_evidence', None), session=session)
+        if problem:
+            return self._reject_correctable_plan(store, task_id, session_id, problem, result,
+                                                  observed_results, note_count, input_ids, review_only)
+        return self._accept_plan(store, task_id, session_id, plan, result, report, research_inputs,
+            research_stage, note_count, environment_generation, input_ids, review_only, observed_results)
+
+    def _defer_for_dialogue(self, store, task_id, session_id):
+        from plumb.workflow.conductor.dialogue_fence import supersede_repairs
+
+        reason = '新消息先交 Lead 处理，本次较早的研究计划未应用。'
+        supersede_repairs(store, store.load_session(session_id).record, reason)
+        self._lead_retry_budget_save(task_id, 0, store=store)
+        self._settle_lead_session(store, session_id, statuses.SESSION_FINISHED)
+        store.append_event(self._ids.mint('evt'), {
+            'task_id': task_id, 'session_id': session_id, 'kind': 'plan_deferred_for_dialogue',
+            'reason': reason, 'simulation': True})
+        return PlanRoundResult(session_id, reason=reason, waiting=True)
+
+    def _accept_plan(self, store, task_id, session_id, plan, result, report, research_inputs,
+                     research_stage, note_count, environment_generation, input_ids, review_only, observed_results):
+        task = store.load_task(task_id).record
+        plan = constrain_stop(store, task_id, plan)
+        original_plan = plan
+        verdicts = self._proposal_verdicts(store, task, plan, report, research_inputs)
+        from plumb.kernel.environment_responsibility import responsibility_problem, apply_responsibilities
+
+        if store.load_session(session_id).record.delivery_contract_version >= 5:
+            from plumb.workflow.conductor.plan_admission import isolate_actions
+
+            plan, verdicts, problem = isolate_actions(store, task_id, plan, verdicts, observed_results)
+            if problem:
+                return self._reject_correctable_plan(store, task_id, session_id, problem, result,
+                    observed_results, note_count, input_ids, review_only)
+        else:
+            problem = (responsibility_problem(store, task_id, plan, verdicts, observed_results)
+                       or gap_assignment_problem(store, task_id, plan, verdicts, observed_results))
+            if problem:
+                return self._reject_correctable_plan(store, task_id, session_id, problem, result,
+                    observed_results, note_count, input_ids, review_only,
+                    diagnostics=getattr(problem, 'diagnostics', ()))
+        product_index = publish_lead_material_index(
+            store, self._ids, task_id, session_id, task.product_id, plan.materials_index)
+        apply_resolutions(store, self._ids, task_id, session_id, plan)
+        apply_repair_resolutions(store, self._ids, task_id, session_id, plan,
+                                 evidence=getattr(self._kernel, '_evidence', None))
+        materialized_by_index = {}
+        materialized, reused = self._apply_verdicts(store, task_id, verdicts, research_inputs,
+            research_stage, materialized_by_index=materialized_by_index)
+        apply_gap_assignments(store, self._ids, task_id, session_id, plan, verdicts, materialized,
+                              materialized_by_index=materialized_by_index)
+        apply_responsibilities(store, self._ids, task_id, session_id, plan, verdicts, materialized,
+                               materialized_by_index=materialized_by_index)
+        self._settle_plan_status(store, task_id, session_id, plan, verdicts, review_only)
+        return self._finish_plan(store, task_id, session_id, plan, original_plan, verdicts,
+            note_count, environment_generation, input_ids, review_only, observed_results,
+            materialized, reused, materialized_by_index, product_index)
+
+    def _settle_plan_status(self, store, task_id, session_id, plan, verdicts, review_only):
+        if not plan.action_errors and not any(verdict.disposition == gate.REJECTED for verdict in verdicts):
+            record_success(store, store.load_session(session_id).record, self._kernel._clock.now())
+            if not review_only:
+                clear_problem(store, self._ids, task_id, self._kernel._clock.now(),
+                              reason='A valid plan was committed.')
+        elif not review_only:
+            from plumb.workflow.conductor.planning_status import blocked_problem as current_blocked_problem
+
+            prior_prob = current_blocked_problem(store, task_id)
+            if prior_prob and prior_prob.get('failure_kind') in ('execution_failed', 'tool_protocol_failed'):
+                clear_problem(store, self._ids, task_id, self._kernel._clock.now(),
+                              reason='Lead execution recovered and emitted a structured plan.')
+        self._lead_retry_budget_save(task_id, 0, store=store)
+        self._settle_lead_session(store, session_id, statuses.SESSION_FINISHED)
+
+    def _finish_plan(self, store, task_id, session_id, plan, original_plan, verdicts, note_count,
+                     environment_generation, input_ids, review_only, observed_results,
+                     materialized, reused, materialized_by_index, product_index):
+        from plumb.workflow.conductor.plan_admission import rejection_errors
+
+        record_plan_event(store, self._ids, task_id, session_id, plan, verdicts, note_count,
+            environment_generation, input_ids, review_only, observed_results, materialized, reused,
+            materialized_by_index=materialized_by_index)
+        resolve_plan_waits(store, self._ids, task_id, session_id, reused, review_only=review_only)
+        rejection = record_correction(store, task_id, session_id, verdicts,
+                                      observed_results or {}, note_count,
+            input_ids=input_ids, review_only=review_only,
+            errors=rejection_errors(plan, verdicts, original_plan=original_plan))
+        return PlanRoundResult(
+            lead_session_id=session_id, verdicts=tuple(verdicts), materialized=tuple(materialized),
+            reused=tuple(reused), narrative=plan.progress_narrative,
+            stop_recommendation=plan.stop_recommendation,
+            reason=rejection,
+            action_errors=plan.action_errors,
+            input_assessments=plan.input_assessments, review_only=review_only,
+            input_resolutions=plan.input_resolutions,
+            repair_resolutions=plan.repair_resolutions,
+            gap_assignments=plan.gap_assignments,
+            product_material_index_path=product_index['index_path'] if product_index else '',
+            product_material_index_entry_count=(product_index['entry_count']
+                                                if product_index else 0),
+        )
+
+    @staticmethod
+    def _read_plan(store, task_id, output, input_ids, review_only, *, immutable_inputs=False, results=None,
+                   research_stage='product:1:open_research', evidence=None, session=None):
+        try:
+            if session and session.delivery_contract_version >= 5:
+                from plumb.contracts.planning_actions import parse_actions
+                from plumb.workflow.conductor.planning_protocol import choices_for
+
+                choices = choices_for(store, session) or {'gaps': {}, 'instances': {}}
+                plan = parse_actions(output, choices)
+            else:
+                plan = Plan.from_dict(output)
+        except (KeyError, TypeError, ValueError) as error:
+            return None, error
+        problem = lead_material_index_plan_problem(
+            store, task_id, plan, research_stage=research_stage)
+        problem = problem or resolution_problem(store, task_id, plan, input_ids, review_only=review_only,
+                                     immutable_inputs=immutable_inputs, observed_results=results)
+        problem = problem or repair_resolution_problem(store, task_id, plan, results or {},
+            review_only=review_only, immutable_inputs=immutable_inputs, evidence=evidence)
+        return plan, problem
+
+    def _reject_correctable_plan(self, store, task_id, session_id, reason, result, results,
+                                 note_count, input_ids, review_only, diagnostics=()):
+        # Incorrect identities require a new judgment; syntax-only repair must preserve values.
+        reason = record_plan_problem(store, task_id, session_id, reason, results or {}, note_count,
+            input_ids=input_ids, review_only=review_only, diagnostics=diagnostics)
+        return self._reject_plan(store, task_id, session_id, reason, result)
+
+    def _reject_planning_content(self, store, task_id, session_id, reason, result,
+                                 note_count, input_ids, review_only):
+        if input_ids or review_only:
+            reason = reject_input_assessment(store, self._kernel._evidence,
+                store.load_session(session_id).record, result, reason,
+                note_count=note_count, input_ids=input_ids, review_only=review_only)
+        return self._reject_plan(store, task_id, session_id, reason, result)
+
+    @staticmethod
+    def _proposal_verdicts(store, task, plan, report, research_inputs):
+        task_id = task.task_id
+        from plumb.kernel.work_replacement import inherit_replacement
+
+        if not research_inputs:
+            plan = replace(plan, next_work_orders=tuple(inherit_reuse(store, task_id,
+                                                       inherit_replacement(store, task_id, proposal))
+                                                       for proposal in plan.next_work_orders))
+        ledger = BudgetLedger.from_dict(store.load_budget(task_id)[0], task.budget)
+        from plumb.contracts.research_experts import task_dispatchable_roster
+
+        roster = frozenset(task_dispatchable_roster(
+            report,
+            goal=task.goal,
+            goal_criteria=task.goal_criteria,
+            goal_reviewer=goal_mode.REVIEWER,
+        ))
+        from plumb.contracts.host_tools import allowed_operations
+
+        operations = allowed_operations(store, task_id)
+        verdicts = gate.gate_plan(plan, roster=roster, ledger=ledger, allowed_operations=operations,
+                                  allowed_read_roots=() if research_inputs else task.read_roots)
+        for error in plan.action_errors:
+            for index in error['proposal_indexes']:
+                if index < len(verdicts):
+                    verdicts[index] = replace(verdicts[index], disposition=gate.REJECTED, reason=error['reason'])
+        resolving_work_ids = frozenset(
+            row['work_order_id']
+            for row in (*plan.input_resolutions, *plan.repair_resolutions)
+            if isinstance(row, dict) and row.get('work_order_id')
+        )
+        verdicts = gate_reuse(
+            store, task_id, verdicts,
+            immutable_inputs=bool(research_inputs),
+            resolving_work_ids=resolving_work_ids,
+        )
+        verdicts = gate.gate_dependencies(store, task_id, verdicts, immutable_inputs=bool(research_inputs))
+        # Environment preparation's creation gate must not reject a reference to work it owns.
+        verdicts = [verdict if verdict.proposal.work_order_id or verdict.proposal.replacement_of else
+                    gate_environment(store, task_id, [verdict])[0] for verdict in verdicts]
+        if not research_inputs:
+            from plumb.kernel.runtime_prerequisites import gap_resolver_consumers
+
+            resolver_consumers = gap_resolver_consumers(store, task_id, plan, verdicts)
+            verdicts = goal_mode.distinct_proposals(store, task_id, verdicts,
+                                                  resolver_consumers=resolver_consumers)
+        return verdicts
+
+    # ---- dispatch (reuse the kernel loop) ----------------------------------
+    @staticmethod
+    def _is_kernel_auto_work(work) -> bool:
+        stage = str(getattr(work, 'research_stage', '') or '')
+        return stage.endswith((':auto_verify', ':auto_extract'))
+
+    def _auto_dispatch_streaming_work(self, task_id: str) -> None:
+        from plumb.workflow.dag_engine import (
+            maybe_auto_dispatch_dynamic_prober,
+            maybe_auto_dispatch_extractor_after_deploy,
+        )
+
+        maybe_auto_dispatch_extractor_after_deploy(self._store, self._ids, task_id)
+        maybe_auto_dispatch_dynamic_prober(self._store, self._ids, task_id, now=self._kernel._clock.now())
+
+    def _auto_fast_lane_blocked(self, store, task_id: str) -> bool:
+        if enabled(store, task_id):
+            return hard_wait(store, task_id)
+        return bool(execution_block_reason(store, task_id) or input_wait_reason(store, task_id))
+
+    def _dispatch_auto_fast_lane(self, task_id: str, inputs=frozenset()) -> bool:
+        """Dispatch kernel-materialized auto_verify / auto_extract work with zero Lead round-trip."""
+        if self._auto_fast_lane_blocked(self._store, task_id):
+            return False
+        pending_auto = [
+            row.record for row in self._store.list_pending_work_orders(task_id)
+            if self._is_kernel_auto_work(row.record) and dispatch_ready(self._store, row.record)
+        ]
+        ready_auto = any(
+            not self._kernel.session_admission_reason(self._store, task_id, work=work)
+            for work in pending_auto
+        )
+        running_auto = any(
+            self._is_kernel_auto_work(row.record) and row.record.status == statuses.RUNNING
+            for row in self._store.list_work_orders(task_id)
+        )
+        if not ready_auto and not (running_auto or (pending_auto and self._kernel.has_active(task_id))):
+            return False
+
+        outcome = self.dispatch_batch(
+            task_id,
+            admission_guard=lambda store, work: (
+                not self._auto_fast_lane_blocked(store, task_id)
+                and (
+                    self._is_kernel_auto_work(work)
+                    or (
+                        not (self._planning_input_snapshot(store, task_id) - inputs)
+                        and not correction_pending(store, task_id)
+                    )
+                )
+            ),
+        )
+        self._auto_dispatch_streaming_work(task_id)
+        if outcome.dispatched or outcome.completed:
+            return True
+        if self._kernel.has_active(task_id):
+            self._kernel.wait_for_activity(task_id)
+            return True
+        return False
+
+    def dispatch_batch(self, task_id: str, *, before_plan_inputs=None, admission_guard=None):
+        """Dispatch one round of gated work via the kernel loop (docs/02 §4 expert half)."""
+        with task_owner(self._store, task_id):
+            self._auto_dispatch_streaming_work(task_id)
+            if enabled(self._store, task_id):
+                # Legacy round-local guards cannot override a newer final impact decision,
+                # while kernel-minted streaming auto-verify / auto-extract work bypasses Lead wait.
+                before_plan_inputs = None
+                admission_guard = lambda store, work: (
+                    (not hard_wait(store, work.task_id) and self._is_kernel_auto_work(work))
+                    or dispatch_guard(store, work, now=self._kernel._clock.now())
+                )
+            outcome = dispatch_material_batch(
+                self, task_id, before_plan_inputs=before_plan_inputs, admission_guard=admission_guard,
+            )
+            if self._check_and_pause_on_quota_exhaustion(task_id):
+                return outcome
+            self._auto_dispatch_streaming_work(task_id)
+            return outcome
+
+
+    def _static_baseline_gap(self, task_id, *, store=None):
+        return static_baseline_gap(store or self._store, task_id)
+
+    # ---- convergence (docs/02 §4) ------------------------------------------
+    def converged(self, task_id: str) -> bool:
+        """True when the loop should stop (docs/02 §4). The predicate is shared with the operator
+        report (``convergence_report``) so the loop and the read never disagree on "done"."""
+        return is_converged(self._store, task_id)
+
+    # ---- the full adaptive loop (auto-approve path) ------------------------
+    def run_to_convergence(self, task_id: str, *, max_plan_rounds=None):
+        with task_owner(self._store, task_id):
+            return self._run_to_convergence_owned(task_id)
+
+    def _run_to_convergence_owned(self, task_id):
+        """Drive plan → dispatch → re-plan until convergence (docs/02 §4).
+
+        This is the auto-approve path (``plan_approval`` auto for same-scope continuation, docs/02
+        §7); manual first-batch approval is enforced one layer up, in the service. Each outer turn
+        restarts the ephemeral Lead, then dispatches up to ``lead_every`` rounds before re-planning.
+        """
+        ensure_preparation(self._store, self._ids, task_id)
+        # A completed independent review is an input to the Lead's next plan. It must
+        # be settled before convergence/stop predicates read the stale author state.
+        settle_exit_reviews(self._store, self._ids, task_id,
+                            max_attempts=self._kernel._max_attempts,
+                            evidence=self._kernel._evidence)
+        if self._store.load_task(task_id).record.goal_criteria:
+            accepted = goal_mode.run_to_acceptance(self, task_id)
+            from plumb.workflow.dag_engine import publish_dag_final_outputs
+
+            try:
+                publish_dag_final_outputs(
+                    store=self._store,
+                    evidence=getattr(self._kernel, '_evidence', None),
+                    ids=self._ids,
+                    task_id=task_id,
+                )
+            except Exception:
+                pass
+            return accepted
+        try:
+            self._drive_convergence(task_id)
+        except BaseException as error:
+            self._kernel.interrupt_task(
+                task_id,
+                source='coordinator_interrupted',
+                error_type=type(error).__name__,
+                reason=str(error),
+            )
+            raise
+        finally:
+            self._kernel.drain_active(task_id)
+        from plumb.workflow.dag_engine import publish_dag_final_outputs, settle_terminal_task_status
+
+        publish_dag_final_outputs(
+            store=self._store, evidence=self._kernel._evidence, ids=self._ids, task_id=task_id,
+        )
+        settle_terminal_task_status(self._store, self._ids, task_id)
+        return self.converged(task_id)
+
+    def _drive_convergence(self, task_id):
+        from plumb.workflow.conductor.limited_report import drive as drive_limited_report
+
+        plan_needed, inputs = True, frozenset()
+        while not is_loop_halted(self._store, task_id):
+            if self._check_and_pause_on_quota_exhaustion(task_id):
+                break
+            self._advance_reforms(task_id)
+            if drive_limited_report(self, task_id):
+                continue
+            self._auto_dispatch_streaming_work(task_id)
+            if not retry_requested(self._store, task_id) and self._dispatch_auto_fast_lane(task_id, inputs):
+                continue
+            if not retry_requested(self._store, task_id) and self._dispatch_permitted(task_id):
+                continue
+            if wait_for_current_problem(self, task_id, allow_admitted_work=True):
+                continue
+            self._supervise_active(task_id)
+            current_inputs = self._planning_input_snapshot(self._store, task_id)
+            changed_inputs = current_inputs - inputs
+            plan_needed = plan_needed or retry_requested(self._store, task_id) or bool(changed_inputs)
+            baseline_gap = self._static_baseline_gap(task_id)
+            if (plan_needed and not baseline_gap and not retry_requested(self._store, task_id)
+                    and review_before_plan(self._store, task_id, changed_inputs)):
+                outcome = self.dispatch_batch(task_id, before_plan_inputs=inputs)
+                if not outcome.completed:
+                    self._kernel.wait_for_activity(task_id)
+                continue
+            inputs = current_inputs
+            if plan_needed and self._can_auto_requeue_without_lead(task_id, changed_inputs):
+                plan_needed = False
+            if plan_needed:
+                plan = self.plan_round(task_id)
+                if plan.waiting:
+                    self._kernel.wait_for_activity(task_id)
+                    continue
+                if plan.interrupted:
+                    break
+                inputs = observed_inputs(self._store, task_id, plan.lead_session_id, inputs)
+                idle = not self._has_pending(task_id) and not self._kernel.has_active(task_id)
+                plan_needed = (correction_pending(self._store, task_id)
+                               or (not plan.plan_rejected and has_unplanned_notes(self._store, task_id)))
+                if plan_needed and idle and (not plan.plan_rejected or correction_pending(self._store, task_id)):
+                    continue
+                if not plan.materialized and not plan_needed and block_material_gap(self, task_id):
+                    break
+                if idle and self._block_idle(task_id, inputs, plan.reason, plan=plan):
+                    break
+                if idle:
+                    if task_id in getattr(self, '_reroute_plan_needed', set()):
+                        self._reroute_plan_needed.discard(task_id)
+                        plan_needed = True
+                    continue
+            outcome = self.dispatch_batch(task_id, admission_guard=lambda store, work:
+                (not input_wait_reason(store, task_id)
+                 and (self._is_kernel_auto_work(work) or local_format_continuation_pending(store, work)))
+                or (not (self._planning_input_snapshot(store, task_id) - inputs)
+                    and not correction_pending(store, task_id)))
+            plan_needed = (bool(self._planning_input_snapshot(self._store, task_id) - inputs)
+                           or has_unplanned_notes(self._store, task_id)
+                           or correction_pending(self._store, task_id))
+            plan_needed, stopped = self._dispatch_progress(task_id, inputs, outcome, plan_needed)
+            if stopped:
+                break
+
+    def _dispatch_progress(self, task_id, inputs, outcome, plan_needed):
+        from plumb.workflow.conductor.dispatch_progress import wait_for_execution
+
+        if not outcome.completed and wait_for_execution(self, task_id, outcome):
+            return plan_needed, False
+        if (not outcome.dispatched and not self._kernel.has_active(task_id)
+                and self._static_baseline_gap(task_id)):
+            return True, False
+        if plan_needed or outcome.dispatched or outcome.completed:
+            return plan_needed, False
+        return plan_needed, self._block_idle(task_id, inputs)
+
+    def _advance_reforms(self, task_id):
+        if enabled(self._store, task_id):
+            self._kernel.advance_research(task_id)
+
+    def _dispatch_permitted(self, task_id):
+        if not enabled(self._store, task_id):
+            return False
+        ready = any(dispatch_ready(self._store, row.record)
+            and not static_baseline_gap(self._store, task_id, candidate=row.record)
+            and dispatch_guard(self._store, row.record, now=self._kernel._clock.now())
+            for row in self._store.list_pending_work_orders(task_id))
+        if not ready:
+            return False
+        outcome = self.dispatch_batch(task_id)
+        if outcome.dispatched or outcome.completed:
+            return True
+        if self._kernel.has_active(task_id):
+            self._kernel.wait_for_activity(task_id)
+            return True
+        return False
+
+    @staticmethod
+    def _idle_input_snapshot(store, task_id):
+        notes = {('note', index) for index in range(len(operator_notes(store, task_id)))}
+        advice = {('lead', row['input_id']) for row in list_leader_inputs(store, task_id)
+                  if row['status'] == 'queued'}
+        messages = {('message', row['message_id']) for row in pending_messages(store, task_id)}
+        results = result_inputs(work_results(store, task_id))
+        return frozenset(notes | advice | messages | results)
+
+    def _planning_input_snapshot(self, store, task_id):
+        if enabled(store, task_id):
+            return current_inputs(store, task_id, now=self._kernel._clock.now(),
+                                  interval_s=self._supervision_interval_s)
+        return self._idle_input_snapshot(store, task_id) | report_inputs(
+            store, task_id, self._kernel._clock.now(), self._supervision_interval_s)
+
+    def _supervise_active(self, task_id):
+        """Ask a live expert for a stage report without interrupting its work."""
+        supervise_active(self, task_id)
+
+    def _block_idle(self, task_id, inputs, reason='', *, plan=None):
+        # Returning an unfinished run must not leave an apparently active task.
+        # Recheck ownership/state in the transaction so pause and new work still win.
+        with self._store.transaction() as store:
+            if is_loop_halted(store, task_id):
+                return True
+            if input_wait_reason(store, task_id):
+                return False
+            # Existing rejected inputs do not create endless planning retries; only new arrivals do.
+            if self._planning_input_snapshot(store, task_id) - inputs:
+                return False
+            if correction_pending(store, task_id):
+                return False
+            from plumb.workflow.conductor.dispatch_progress import has_dispatch_path
+
+            if (any(row.record.task_id == task_id for row in store.list_inflight_sessions())
+                    or has_dispatch_path(self, store, task_id)):
+                return False
+            if self._advance_epoch_before_report(store, task_id):
+                return False
+            waits = goal_mode.active_wait_reasons(store, task_id)
+            audit = goal_mode.build_convergence_audit(store, task_id, plan=plan)
+            from plumb.kernel.external_input import pending_requests
+
+            pending_ext = pending_requests(store, task_id)
+            executable_branches = audit.get('independently_executable_branches') or []
+            if (
+                pending_ext
+                and audit.get('all_external_waits_controller_config_optional')
+                and executable_branches
+            ):
+                reroute_basis = {
+                    'kind': 'optional_controller_config_reroute',
+                    'pending_ext': sorted(pending_ext.keys()),
+                    'branches': list(executable_branches[:6]),
+                    'results': [list(row) for row in sorted(result_inputs(work_results(store, task_id)))],
+                }
+                prior = [
+                    row for row in store.list_events(task_id, kinds=('goal_no_action',))
+                    if row.get('basis') == reroute_basis
+                ]
+                if not prior:
+                    store.append_event(self._ids.mint('evt'), {
+                        'kind': 'goal_no_action',
+                        'task_id': task_id,
+                        'basis': reroute_basis,
+                        'convergence_audit': audit,
+                        'reason': (
+                            'Waiting work only lacks optional local controller preparation_tools '
+                            '(blocker_scope=controller_config); PortBus degraded fallback onto '
+                            'EXTRACTED_TREE is active. Do NOT reuse the waiting work order as a no-op; '
+                            'dispatch independently executable branches now: '
+                            + ', '.join(executable_branches[:6])
+                        ),
+                        'simulation': True,
+                    })
+                    if not hasattr(self, '_reroute_plan_needed'):
+                        self._reroute_plan_needed = set()
+                    self._reroute_plan_needed.add(task_id)
+                    return False
+
+            causes = [reason]
+            if plan is not None and plan.reused and not plan.materialized:
+                reused_states = []
+                for wid in plan.reused:
+                    loaded_wo = store.load_work_order(wid)
+                    if loaded_wo is not None:
+                        wo = loaded_wo.record
+                        reused_states.append(
+                            f'{wid}({wo.expert_id}:{wo.status}'
+                            + (f'/{wo.waiting_for}' if wo.waiting_for else '') + ')'
+                        )
+                if reused_states:
+                    causes.append(
+                        '复用既有工单身份未解除等待，当前无可领取执行工单：' + ', '.join(reused_states)
+                    )
+            causes.extend(dict.fromkeys(waits))
+            causes.append(unassociated_repair_reason(
+                store, task_id, evidence=getattr(self._kernel, '_evidence', None),
+            ))
+            explanation = '；'.join(cause for cause in causes if cause) or '未满足的条件尚无可执行的后续工单。'
+            lead_narrative = str(getattr(plan, 'narrative', '') or '').strip() if plan is not None else ''
+            from plumb.kernel.limited_report import ensure_request
+
+            if ensure_request(store, self._ids, self._kernel._evidence, task_id, explanation):
+                return False
+            goal_mode.block(
+                store, self._ids, task_id, '研究暂时无法推进：' + explanation,
+                lead_narrative=lead_narrative, convergence_audit=audit,
+            )
+            return True
+
+    def _advance_epoch_before_report(self, store, task_id):
+        from plumb.contracts.environment import preparation_pending, has_unplanned_environment
+        from plumb.workflow.conductor.impact import hard_wait
+        from plumb.workflow.conductor.planning_status import blocked_problem
+        from plumb.workflow.dag_engine import advance_dag_epoch, should_advance_epoch
+
+        task = store.load_task(task_id).record
+        plan = latest_plan(store, task_id) or {}
+        if (task.goal_criteria or task.status != statuses.RUNNING or hard_wait(store, task_id)
+                or blocked_problem(store, task_id)
+                or not plan.get('stop_recommendation') or plan.get('rejected')
+                or preparation_pending(store, task_id) or has_unplanned_environment(store, task_id)
+                or goal_mode.active_wait_reasons(store, task_id)):
+            return False
+        if any(row.record.status in (statuses.PENDING, statuses.RUNNING, statuses.WAITING, statuses.PAUSED)
+               for row in store.list_work_orders(task_id)):
+            return False
+        reason = should_advance_epoch(store, task_id)
+        if not reason:
+            return False
+        # Exhaust another authorized research wave before creating a final report.
+        advance_dag_epoch(store, self._ids, task_id, reason)
+        if not hasattr(self, '_reroute_plan_needed'):
+            self._reroute_plan_needed = set()
+        self._reroute_plan_needed.add(task_id)
+        return True
+
+    # ---- lead session plumbing ---------------------------------------------
+    def _open_lead_session(self, task_id: str, store, *, review_only=False) -> str:
+        session_id = self._ids.mint('lead')
+        # A Lead has no work order of its own; it is its own unit (docs/02 §6).
+        store.create_session(
+            Session(
+                session_id=session_id,
+                task_id=task_id,
+                role=LEAD_ROLE,
+                status=statuses.SESSION_RUNNING,
+                provider_id=self._kernel.scheduling.provider_id,
+                **lead_session_fields(store, task_id, session_id),
+            )
+        )
+        self._kernel.lease_session(session_id, store=store)
+        prepare_agent(store, self._ids, session_id, CONDUCTOR_EXPERT_ID)
+        consume_retry(store, task_id, session_id, review_only=review_only)
+        return session_id
+
+    def _lead_input_snapshot(self, task_id, session, review_only=False, *, store=None):
+        store = store or self._store
+        if session.repair_of_session_id:
+            state = latest_lead_format(store, task_id)
+            return ([], [], tuple(state.get('planning_input_ids', ())),
+                    state.get('planning_note_count', 0), state.get('review_only', False))
+        notes = operator_notes(store, task_id)
+        advice = list_leader_inputs(store, task_id)
+        identifiers = tuple(row['input_id'] for row in advice if row['status'] == 'queued')
+        return notes, advice, identifiers, len(notes), review_only
+
+    def _settle_lead_session(self, store, session_id: str, status: str) -> None:
+        from plumb.kernel.agents import finish_agent
+
+        fresh = store.load_session(session_id)
+        if fresh.record.status == statuses.SESSION_RUNNING:
+            store.save_session(Stored(fresh.record.with_status(status).released(), fresh.revision))
+            finish_agent(store, session_id)
+
+    # ---- gate outcomes → persisted facts -----------------------------------
+    def _apply_verdicts(self, store, task_id, verdicts, research_inputs=(),
+                        research_stage='product:1:open_research', *, materialized_by_index=None):
+        materialized, reused = [], []
+        for index, verdict in enumerate(verdicts):
+            if verdict.disposition != gate.ACCEPTED:
+                self._record_rejection(store, task_id, verdict)
+            elif verdict.proposal.work_order_id:
+                reused.append(self._reuse(store, task_id, verdict.proposal))
+            else:
+                materialized.append(self._materialize(store, task_id, verdict.proposal,
+                                                       research_inputs, research_stage))
+                if materialized_by_index is not None:
+                    materialized_by_index[index] = materialized[-1]
+        return materialized, reused
+
+    def _reuse(self, store, task_id, proposal):
+        loaded = store.load_work_order(proposal.work_order_id)
+        target_status = loaded.record.status if loaded is not None else ''
+        target_waiting_for = loaded.record.waiting_for if loaded is not None else ''
+        reason = 'Existing work reused; its contract and attempts are unchanged.'
+        if target_status == statuses.WAITING:
+            reason += (
+                f' Status remains waiting ({target_waiting_for or "unclaimable"}); '
+                'reuse records identity validity only and does not clear waits or accept deliveries.'
+            )
+        store.append_decision(self._ids.mint('dec'), {
+            'by': 'kernel', 'task_id': task_id, 'disposition': gate.ACCEPTED,
+            'action_kind': 'reuse_existing_work',
+            'state_changed': False,
+            'delivery_acceptance_effect': 'none',
+            'target_work_status': target_status,
+            'target_waiting_for': target_waiting_for,
+            'work_order_id': proposal.work_order_id, 'profile_id': proposal.profile_id,
+            'goal': proposal.goal, 'reason': reason})
+        return proposal.work_order_id
+
+    def _materialize(self, store, task_id, proposal, research_inputs=(),
+                      research_stage='product:1:open_research') -> str:
+        from plumb.kernel.work_replacement import replacement_work, rebind_consumers
+        from plumb.workflow.prerequisites import bind_requirements
+
+        work_order_id = self._ids.mint('wo')
+        goal = proposal.goal
+        stage = research_stage if research_inputs else self._proposal_stage(store, task_id, proposal)
+        work = replacement_work(store, WorkOrder(
+                work_order_id=work_order_id,
+                task_id=task_id,
+                goal=goal,
+                acceptance=proposal.acceptance,
+                expert_id=proposal.profile_id,
+                status=statuses.PENDING,
+                targets=proposal.targets, operation=proposal.operation,
+                priority=proposal.priority,
+                inputs=tuple(research_inputs),
+                research_stage=stage,
+                depends_on=proposal.depends_on,
+                material_requirements=proposal.material_requirements, production_kind=proposal.production_kind,
+                port_bindings=dict(proposal.port_bindings),
+            ), proposal)
+        work = bind_requirements(store, self._ids, work)
+        store.create_work_order(work)
+        rebind_consumers(store, self._ids, work, proposal)
+        if not research_inputs:
+            goal_mode.record_admitted(store, self._ids, task_id, work_order_id, proposal)
+        from plumb.kernel.port_bus import list_packets
+
+        upstream_packet_ids = (
+            [pkt.packet_id for pkt in list_packets(store, task_id)]
+            if hasattr(store, '_repo') else []
+        )
+        store.append_decision(
+            self._ids.mint('dec'),
+            {
+                'by': 'kernel',
+                'task_id': task_id,
+                'disposition': gate.ACCEPTED,
+                'work_order_id': work_order_id,
+                'profile_id': proposal.profile_id,
+                'goal': proposal.goal,
+                'upstream_packet_ids': upstream_packet_ids,
+                'reason': 'Proposal admitted; work order materialized.',
+            },
+        )
+        return work_order_id
+
+    @staticmethod
+    def _proposal_stage(store, task_id, proposal):
+        from plumb.contracts.environment import DYNAMIC_EXPERTS, ENVIRONMENT_EXPERTS
+
+        state = environment_for(store, task_id)
+        if state is None:
+            return ''
+        purpose = proposal.purpose
+        if not purpose:
+            if proposal.profile_id in ENVIRONMENT_EXPERTS:
+                purpose = 'environment'
+            elif not lead_managed(state):
+                purpose = 'dynamic' if proposal.profile_id in DYNAMIC_EXPERTS else 'static'
+        if purpose == 'environment':
+            if lead_managed(state):
+                phase = {'predeploy_planner': 'planning', 'env_doctor': 'compatibility',
+                         'deployment_engineer': 'deployment'}.get(proposal.profile_id)
+                return 'lab:environment' + (':' + phase if phase else '')
+            return 'lab:environment:' + preparation_phase(proposal.profile_id, state)
+        if lead_managed(state) and not purpose:
+            return ''
+        return 'lab:' + purpose
+
+    def _record_rejection(self, store, task_id, verdict) -> None:
+        store.append_decision(
+            self._ids.mint('dec'),
+            {
+                'by': 'kernel',
+                'task_id': task_id,
+                'disposition': gate.REJECTED,
+                'profile_id': verdict.proposal.profile_id,
+                'goal': verdict.proposal.goal,
+                'reason': verdict.reason,
+            },
+        )
+
+    def _reject_plan(self, store, task_id, lead_session_id, reason, result, *, interrupted=False,
+                     format_error=False, execution_failed=False, record_status=True) -> PlanRoundResult:
+        # A whole-plan reject (no output / Lead smuggled findings): the Lead overstepped as a session,
+        # so its session is blocked and the reason is on the decisions trail (docs/02 §6).
+        if interrupted or execution_failed or result.stop_reason or not format_error:
+            # Release any running correction owned by this Lead session before blocking it.
+            # Correctable rejections already transitioned state to pending/exhausted so this is a no-op there.
+            release_running_correction(store, task_id, lead_session_id)
+        if interrupted or result.stop_reason:
+            from plumb.kernel.format_recovery import rearm_format_after_cleanup
+            from plumb.persistence.session_runtime import SessionRuntime
+
+            session = store.load_session(lead_session_id).record
+            receipt = SessionRuntime(self._kernel._evidence, task_id, lead_session_id).cleanup_receipt()
+            rearm_format_after_cleanup(store, session, cleanup_confirmed=receipt['cleanup_confirmed'],
+                                       evidence=self._kernel._evidence)
+        store.append_decision(
+            self._ids.mint('dec'),
+            {'by': 'kernel', 'task_id': task_id, 'session_id': lead_session_id,
+             'disposition': gate.REJECTED, 'reason': reason,
+             'output': result.output,
+             **archived_raw_events(lead_session_id, result.raw_events),
+             'stop_reason': result.stop_reason, 'format_error': format_error,
+             'execution_failed': execution_failed},
+        )
+        self._settle_lead_session(store, lead_session_id, statuses.SESSION_BLOCKED)
+        outcome = PlanRoundResult(lead_session_id=lead_session_id, plan_rejected=True,
+                                  reason=reason, interrupted=interrupted, format_error=format_error,
+                                  execution_failed=execution_failed)
+        if record_status:
+            remember_outcome(store, self._ids, task_id, outcome, self._kernel._clock.now())
+        return outcome
+
+    # ---- helpers -----------------------------------------------------------
+    @staticmethod
+    def _lead_overstep(raw) -> str | None:
+        # Two Lead-overstep guards before the per-proposal gate runs (docs/02 §6).
+        if not isinstance(raw, dict):
+            return 'Conductor produced no structured plan.'
+        if raw.get('findings'):
+            return 'Lead plan carries findings; the conductor must not produce research claims.'
+        return None
+
+    def _meter(self, session_id, task_id, result) -> None:
+        if self._metering is not None:
+            self._metering.append(session_id, task_id, result.usage)
+
+    def _can_auto_requeue_without_lead(self, task_id: str, changed_inputs: frozenset) -> bool:
+        """Avoid waking Frontier Lead for non-terminal auto-cancelled retries with no new PortPackets."""
+        if (changed_inputs or retry_requested(self._store, task_id)
+                or has_unplanned_notes(self._store, task_id)
+                or correction_pending(self._store, task_id)):
+            return False
+        if latest_plan(self._store, task_id) is None or not self._has_pending(task_id):
+            return False
+        results = work_results(self._store, task_id)
+        return any(row.get('transient_cancelled') for row in results.values())
+
+    def _has_pending(self, task_id: str) -> bool:
+        refresh_dependencies(self._store, task_id)
+        return bool(self._store.list_pending_work_orders(task_id))

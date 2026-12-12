@@ -1,0 +1,780 @@
+"""Human-facing projections of messages and receipts; rendering never changes task verdicts."""
+
+import json
+from dataclasses import dataclass, field, replace
+import threading
+from plumb.cli.leader_inputs import leader_input_text
+from plumb.cli.streaming_text import fragments, object_start, without_fence
+from plumb.executor.structured_output import parse_object
+from plumb.cli.cleanup_display import cleanup_text, display_status, display_work_status
+from plumb.cli.delivery_display import (
+    delivery_text, extract_zero_day_findings, goal_check_text, publication_text,
+    stage_delivery_text, zero_day_text,
+)
+from plumb.cli.usage_display import usage_text
+from plumb.cli.planning_display import planning_text
+
+
+STATUS_LABELS = {
+    'running': '研究中', 'pending': '等待中', 'completed': '已完成', 'blocked': '已阻塞',
+    'pausing': '正在暂停并清理', 'paused': '已暂停', 'cancelling': '正在停止并清理',
+    'cancelled': '已停止', 'failed': '执行失败', 'draft': '新会话', 'idle': '等待输入',
+    'waiting': '等待前置条件', 'planned': '已安排', 'ready': '已就绪', 'static_only': '仅静态研究',
+    'reviewing': '等待独立审核', 'format_repair': '等待交付纠正', 'format_blocked': '交付格式阻塞',
+    'format_repair_running': '正在纠正交付',
+    'replaced': '已有显式替代工单', 'observed': '观察已记录', 'unobserved': '尚未观察',
+    'stage_recorded': '前置事实已取得，专家报告仍须验收',
+    'cleanup_pending': '清理待确认',
+    'host_control': '等待内部协调条件解除',
+}
+
+
+def status_label(status):
+    return STATUS_LABELS.get(status, status or '等待输入')
+
+
+def runtime_text(frame):
+    text = frame.get('text', '')
+    if frame.get('kind') != 'status' or frame.get('item_id') or frame.get('item'):
+        return text
+    # A model turn receipt says nothing about the task's delivery or goal verdict.
+    labels = {'inProgress': '本轮模型正在回复。',
+              'completed': '本轮模型回复已结束；交付与目标验收以任务报告为准。',
+              'failed': '本轮模型执行失败。', 'interrupted': '本轮模型已中断。'}
+    return labels.get(text, text)
+
+
+def agent_name(agent):
+    label = agent.get('label')
+    return label if label and label != agent['expert_id'] else expert_title(agent['expert_id'])
+
+
+def expert_title(identifier):
+    names = {'conductor': 'Plumb', 'predeploy_planner': '材料与安装规划专家',
+             'deployment_engineer': '部署专家', 'env_doctor': '环境诊断专家',
+             'surface_mapper': '攻击面专家', 'extractor': '材料提取专家',
+             'api_extractor': '接口分析专家', 'arch_analyst': '架构分析专家',
+             'dynamic_prober': '动态验证专家', 'review_reanalyst': '独立复核专家',
+             'vuln_sqli': 'SQL 注入分析专家', 'auth_auditor': '认证审计专家',
+             'cred_config_hunter': '凭据与配置分析专家', 'sca_analyst': '组件分析专家'}
+    name = names.get(identifier)
+    return f'{name}（{identifier}）' if name and identifier != 'conductor' else name or identifier
+
+
+def short_expert_title(identifier):
+    return 'Leader' if identifier in ('', 'Plumb', 'conductor') else expert_title(identifier).split('（', 1)[0]
+
+
+def agent_description(agent):
+    role = {'lead': '编排', 'expert': '研究专家', 'experiment': '实验专家'}[agent['role']]
+    lane = agent['lane']
+    scope = f'独立工单 {lane}' if lane != agent['expert_id'] else '任务内专家'
+    conversation = '已有连续会话' if agent['thread_id'] else '未建立连续会话'
+    return ' · '.join((agent_name(agent), role, status_label(agent['status']), scope, conversation))
+
+
+def status_text(state):
+    groups = state.get('work_orders_by_status', {})
+    counts = [f'{status_label(display_work_status(name, state.get("status")))} {len(items)}'
+              for name, items in groups.items() if items]
+    capacity = concurrency_text(state)
+    text = ' · '.join([status_label(display_status(state)), *([capacity] if capacity else []), *counts])
+    if cleanup := cleanup_text(state):
+        text += '\n' + cleanup
+    if planning := planning_text(state):
+        text += '\n' + planning
+    if zd := zero_day_text(state):
+        text += '\n' + zd
+    return text + ('\n' + pause_text(state) if state.get('pause') else '')
+
+
+def pause_text(state):
+    pause = state.get('pause')
+    if not pause:
+        return ''
+    text = '暂停来源：' + pause['reason']
+    if pause.get('error_type'):
+        text += ' 异常类型：' + pause['error_type']
+    return text
+
+
+def concurrency_text(state):
+    scheduling = state.get('scheduling')
+    if scheduling is None:
+        return ''
+    text = (f'本任务在途 {scheduling["active_task"]}/{scheduling["max_inflight_per_task"]}'
+            f' · 全局 {scheduling["active_total"]}/{scheduling["max_inflight"]}')
+    if scheduling.get('provider_max_inflight') is not None:
+        text += f' · 服务商 {scheduling["active_provider"]}/{scheduling["provider_max_inflight"]}'
+    if scheduling['reviewing_count']:
+        text += f' · 待验收 {scheduling["reviewing_count"]}'
+    if scheduling.get('rework_count'):
+        text += f' · 返工 {scheduling["rework_count"]}'
+    if scheduling.get('format_repair_count'):
+        text += f' · 格式修复 {scheduling["format_repair_count"]}'
+    reasons = dict.fromkeys(row['reason'] for row in scheduling.get('waiting', ())
+                            if row['kind'] in ('resource', 'capacity') and row.get('reason'))
+    if reasons:
+        text += ' · ' + ' / '.join(reasons)
+    return text
+
+
+def report_text(report):
+    from plumb.cli.research_start import timing_text
+    from plumb.cli.constrained_display import constrained_lines
+
+    lines = [f'任务 {report["task_id"]} · {status_label(display_status(report))}']
+    lines.extend(_delivery_sections(report, details=True))
+    if planning := planning_text(report):
+        lines.append(planning)
+    summary = report.get('research_summary', {})
+    if summary.get('objective'):
+        lines.append('研究目标：' + summary['objective'])
+    if timing := timing_text(summary.get('research_start')):
+        lines.append(timing)
+    lines.extend(_execution_issues(report, details=True))
+    if cleanup := cleanup_text(report):
+        lines.append(cleanup)
+    if report.get('pause'):
+        lines.append(pause_text(report))
+    lines.extend(_research_results(summary, details=True))
+    lines.extend(constrained_lines(summary))
+    if zd := zero_day_text(report):
+        lines.append(zd)
+    lines.extend(leader_input_text(row, details=True) for row in report.get('leader_inputs', ()))
+    if report['status'] == 'running':
+        lines.append('本轮调用已返回，任务尚未进入最终完成状态。')
+    goal = report.get('goal')
+    if goal:
+        lines.append('目标验收：' + ('已通过独立验收。' if goal['verified'] else '尚未通过。'))
+        if checks := goal_check_text(goal):
+            lines.append(checks)
+        if goal.get('feedback') and goal['feedback'] != report.get('stop_reason'):
+            lines.append(goal['feedback'])
+    pending = (goal or report).get('open_criteria', ())
+    if pending:
+        lines.append('仍需处理：\n' + '\n'.join(f'- {row["criterion_id"]}' for row in pending))
+    lines.append(usage_text(report.get('usage')))
+    if report.get('stop_reason'):
+        lines.append('停止原因：' + report['stop_reason'])
+    return '\n\n'.join(lines)
+
+
+def conversation_reply(report):
+    summary = report.get('research_summary', {})
+    lines = _delivery_sections(report)
+    lines.extend(_research_results(summary, include_outstanding=False))
+    if planning := planning_text(report):
+        lines.append(planning)
+    if not summary.get('results') and not report.get('stage_deliveries'):
+        lines.insert(0, '当前尚无已接纳并附证据引用的研究结论。')
+    if zd := zero_day_text(report):
+        lines.append(zd)
+    lines.extend(_outstanding_summary(summary, False))
+    lines.extend(_execution_issues(report))
+    if cleanup := cleanup_text(report):
+        lines.append(cleanup)
+    if report.get('pause'):
+        lines.append(pause_text(report))
+    if (report.get('stop_reason') and report['status'] in ('blocked', 'failed')
+            and report['stop_reason'] not in summary.get('unresolved', [])):
+        lines.append('当前阻塞：' + public_excerpt(report['stop_reason']))
+    goal = report.get('goal')
+    if goal and goal['verified']:
+        lines.append('原始目标已通过独立验收。')
+    elif goal:
+        lines.append('原始目标尚未通过独立验收。')
+    else:
+        lines.append('任务状态：' + status_label(display_status(report)) + '；未提供独立目标验收结论。')
+    lines.append(_next_step(report))
+    return '\n\n'.join(lines)
+
+
+def _delivery_sections(report, *, details=False):
+    sections = [stage_delivery_text(report.get('stage_deliveries', []), details=details),
+                publication_text(report.get('publication'))]
+    if details:
+        sections.append(delivery_text(report.get('expert_deliveries', [])))
+    return [section for section in sections if section]
+
+
+def _next_step(report):
+    if cleanup := report.get('cleanup_pending'):
+        return '下一步：' + cleanup['recovery'] + ' 输入 /report 查看清理未确认操作与故障记录。'
+    steps = {'paused': '研究已暂停。输入 /continue 可从当前记录继续研究。',
+             'blocked': '研究遇到阻塞，尚未完成。先解决上述阻塞，再继续未完成的研究。',
+             'failed': '本轮执行失败，研究尚未完成。先处理执行失败，再继续未完成的研究。',
+             'running': '本轮调用已返回，任务尚未进入最终完成状态。后续仍需处理未完成事项。',
+             'cancelled': '研究已停止，未完成事项保留在记录中。',
+             'pausing': '正在暂停研究并确认执行清理。',
+             'cancelling': '正在停止研究并确认执行清理。',
+             'completed': '本轮研究已结束，可查看报告中的证据与验收记录。'}
+    return '下一步：' + steps.get(report['status'], '查看当前记录，按未完成事项继续研究。') + ' 输入 /report 查看完整报告。'
+
+
+def _execution_issues(report, *, details=False):
+    failures = report.get('execution_failures', [])
+    if not details:
+        failures = [row for row in failures if row['retry_state'] not in ('resolved', 'superseded')]
+    if not failures:
+        return []
+    states = {'waiting': '已安排延迟重试', 'ready': '等待重新启动', 'running': '正在重试',
+              'exhausted': '自动故障重试已耗尽', 'blocked': '需要处理执行故障',
+              'cleanup_pending': '执行清理尚未确认', 'resolved': '已恢复',
+              'superseded': '已有后续故障记录'}
+    rows = []
+    for failure in failures:
+        owner = expert_title(failure['expert_id']) if details else short_expert_title(failure['expert_id'])
+        phase = '初始化握手' if failure['phase'] == 'initialize' else failure['phase']
+        if failure.get('error_kind') == 'provider_rate_limit':
+            phase = '服务商限流'
+        state = states.get(failure['retry_state'], failure['retry_state'])
+        identity = f' · {failure["session_id"]}' if details else ''
+        reason = failure['reason'] if details else public_excerpt(failure['reason'])
+        rows.append(f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}')
+    return ['执行故障与恢复：\n\n' + '\n'.join(rows)]
+
+
+def _research_results(summary, *, details=False, include_outstanding=True):
+    lines = []
+    results = summary.get('results', [])
+    observations = [(row, text) for row in results for text in row['findings']]
+    if observations:
+        shown = observations if details else observations[:5]
+        rows = [f'- {text if details else public_excerpt(text)}\n  来源：{_result_source(row, details)}；证据：'
+                + '、'.join(row['evidence_ids'] if details else row['evidence_ids'][:3]) for row, text in shown]
+        lines.append('已接纳的研究记录：\n\n' + '\n'.join(rows))
+        if len(observations) > len(shown):
+            lines.append('其余研究记录和引用保留在完整报告。')
+    activity = summary.get('execution_progress', [])
+    if activity:
+        shown = activity if details else activity[-3:]
+        rows = ['- ' + row['text'] + '；证据：' + row['evidence_id']
+                + ('\n  ' + '；'.join(row['details']) if row['details'] else '') for row in shown]
+        lines.append('已记录的执行进展（不代表研究结论或材料就绪）：\n\n' + '\n'.join(rows))
+    environment = summary.get('environment')
+    if environment:
+        from plumb.cli.terminal_progress import STAGES
+
+        stage = STAGES.get(environment['stage'], environment['stage'])
+        lines.append(f'环境进度：{stage} · {status_label(environment["status"])}。')
+        if deployment := environment.get('deployment'):
+            lines.append(_deployment_text(deployment))
+        if 'service_ready' in environment:
+            material = '材料已可读' if environment['material_ready'] else '材料可用于研究尚未确认'
+            service = ('实际就绪验证通过' if environment['service_ready'] else
+                       '服务未就绪，动态研究等待实际验证')
+            if environment.get('lead_managed'):
+                service = '所报服务检查已通过' if environment['service_ready'] else '尚无通过的服务就绪验证'
+            lines.append(f'{material}；{service}。')
+        verification = environment.get('verification', {})
+        if verification.get('error'):
+            reason = verification['error'] if details else public_excerpt(verification['error'])
+            lines.append('本次就绪检查未通过：' + reason + '\n证据：'
+                         + '、'.join(verification['evidence_ids']))
+    if include_outstanding:
+        lines.extend(_outstanding_summary(summary, details))
+    return lines
+
+
+def _deployment_text(deployment):
+    carriers = {'container': 'Docker 容器', 'qemu_vm': 'QEMU 虚拟机',
+                'dedicated_vm': '独立虚拟机', 'isolated_rootfs': '隔离根文件系统'}
+    selected = deployment.get('selected_carrier')
+    mode = carriers.get(selected, selected) if selected else '待选择隔离载体'
+    if deployment.get('orchestration') == 'lead':
+        return '工作顺序由 Lead 按目标编排。' + (f'已记录载体：{mode}。' if selected else '')
+    order = '部署验证通过后开展研究' if deployment['research_order'] == 'deployment_first' else '静态研究可并行'
+    return f'部署方案：{mode}；{order}。'
+
+
+def _result_source(row, details):
+    name = expert_title(row['expert_id']) if details else short_expert_title(row['expert_id'])
+    return name + (f' · {row["work_order_id"]}' if row.get('work_order_id') else '')
+
+
+def _outstanding_summary(summary, details):
+    lines = []
+    counts = summary.get('work_order_counts', {})
+    if counts:
+        states = '、'.join(f'{status_label(display_work_status(status, summary.get("task_status")))} {count}'
+                         for status, count in counts.items())
+        lines.append(f'工单共 {sum(counts.values())} 项：{states}。')
+    history = summary.get('historical_reviews', [])
+    if history:
+        lines.append(f'另有 {len(history)} 项历史审核，原结论保留在完整报告。')
+        if details:
+            lines.append('历史审核：\n\n' + '\n'.join(
+                f'- {row["work_order_id"]} · {status_label(row["status"])} · '
+                f'对应 {row["source_work_order_id"]} 第 {row["source_attempt"]} 次提交；'
+                f'当前为第 {row["current_source_attempt"]} 次提交。\n  原因：{row["reason"]}'
+                + (f'；纠正复核：{row["superseded_by"]}' if row['superseded_by'] else '') for row in history))
+    unresolved = list(dict.fromkeys(summary.get('unresolved', [])))
+    if unresolved:
+        lines.append('尚待解决：\n\n' + '\n'.join('- ' + public_excerpt(text) for text in unresolved))
+    outstanding = summary.get('outstanding', [])
+    shown = outstanding if details else outstanding[:5]
+    if shown:
+        lines.append('未完成工单：\n\n' + '\n'.join('- ' + _outstanding_text(row) for row in shown))
+    if len(shown) < len(outstanding):
+        lines.append(f'另有 {len(outstanding) - len(shown)} 项未完成工单；输入 /report 查看完整清单。')
+    return lines
+
+
+def _outstanding_text(row):
+    from plumb.cli.terminal_progress import STAGES
+
+    stage = STAGES.get(row['stage'], '研究')
+    reason = row.get('wait_reason') or status_label(row.get('phase', row['status']))
+    upstream = row.get('upstream_work_order_ids', [])
+    details = (' 上游：' + '、'.join(upstream) + '。') if upstream else ''
+    if row.get('delivery_reason') and row['delivery_reason'] != reason:
+        label = ' 历史交付诊断（非当前状态）：' if row.get('delivery_historical') else ' 原交付诊断：'
+        details += label + row['delivery_reason'] + '。'
+    for refusal in row.get('host_refusals', []):
+        details += f' 未执行动作：{refusal["reason"]}（{refusal["refusal_id"]}）。'
+    for prerequisite in row.get('prerequisites', []):
+        producer = prerequisite.get('producer_work_order_id') or '尚无可执行生产者'
+        condition = prerequisite.get('resume_condition') or prerequisite.get('blocker_code') or ''
+        details += f' 前置请求 {prerequisite["request_id"]}：{producer}；{condition}。'
+    # Saved reports from before the work-ID projection still render with their original labels.
+    prefix = f'{row["work_order_id"]} · ' if row.get('work_order_id') else ''
+    return f'{prefix}{stage}：{expert_title(row["expert_id"])}，{reason}。{details}'
+
+
+def public_excerpt(text, limit=480):
+    return text if len(text) <= limit else text[:limit].rstrip() + '…（节选，全文见详情或报告）'
+
+
+def public_message(text, *, streaming=False):
+    """Keep machine deliveries out of the conversation without inventing accepted conclusions."""
+    parts = public_fragments(text, streaming=streaming)
+    fallback = '正在生成回复…' if streaming else '已收到回复，完整内容保留在证据记录。'
+    return '\n\n'.join(value for path, value in parts if path[0] != 'next_work_orders') or fallback
+
+
+def collapsible_reply(entry):
+    return entry.role == 'assistant' and entry.kind == 'message' and expert_entry(entry)
+
+
+def expert_entry(entry):
+    return (entry.actor_role in ('expert', 'experiment') or entry.label not in ('', 'conductor', 'Plumb')
+            or bool(entry.agent_id and not entry.label))
+
+
+def tool_failed(entry):
+    return entry.exit_code not in (None, 0) or entry.status in ('failed', 'blocked')
+
+
+def public_fragments(text, *, streaming=False):
+    original = text
+    text, start = object_start(text)
+    if start is None:
+        return [(('prefix',), text)]
+    prefix = without_fence(text[:start])
+    parts = [(('prefix',), prefix)] if prefix else []
+    if streaming:
+        return parts + list(fragments(text[start:]))
+    try:
+        body = parse_object(text)
+        _check_public_fields(body)
+    except ValueError:
+        return parts + [(('format',), '已收到专家回复，交付格式仍待检查。原文保留在证据记录。')]
+    if not any(key in body for key in ('progress_narrative', 'next_work_orders', 'work_order_id')):
+        return [(('prefix',), original)]
+    parts.extend(fragments(text[start:]))
+    if 'work_order_id' in body:
+        parts.append((('submission',), '专家已提交研究结果，是否接纳由交付门禁判定。'))
+    _, end = json.JSONDecoder().raw_decode(text, start)
+    suffix = without_fence(text[end:])
+    if suffix:
+        parts.append((('suffix',), suffix))
+    return parts
+
+
+def _check_public_fields(body):
+    if 'progress_narrative' in body:
+        narrative, orders = body['progress_narrative'], body.get('next_work_orders', [])
+        if not isinstance(narrative, str) or not isinstance(orders, list):
+            raise ValueError('Invalid public plan fields')
+        if any(not isinstance(row, dict) or not isinstance(row.get('goal'), str) for row in orders):
+            raise ValueError('Invalid public work order')
+    if 'work_order_id' not in body:
+        return
+    for name in ('findings', 'open_items'):
+        values = body.get(name, [])
+        if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+            raise ValueError('Invalid public delivery fields')
+
+
+@dataclass
+class ChatEntry:
+    key: str
+    role: str
+    text: str
+    created_at: float | None
+    agent_id: str | None = None
+    label: str = ''
+    kind: str = 'message'
+    status: str = ''
+    command: str = ''
+    exit_code: int | None = None
+    item: dict | None = None
+    streaming: bool = False
+    message_phase: str | None = None
+    actor_role: str | None = None
+    audience: str | None = None
+    reply_status: str | None = None
+    content_format: str | None = None
+    response_format: str | None = None
+    reply_id: str | None = None
+    session_id: str | None = None
+    turn_id: str | None = None
+    stream_outcome: str | None = None
+    version: int = field(default=0, compare=False)
+
+
+class Transcript:
+    MAX_ENTRIES = 4000
+
+    def __init__(self):
+        self.entries = {}
+        self.revision = 0
+        self._notices = 0
+        self._lock = threading.RLock()
+        self._visible_cache_key = None
+        self._sorted_all = []
+        self._visible_main = []
+        self._by_agent = {}
+        self._evict_limit = self.MAX_ENTRIES
+        self._last_cap = self.MAX_ENTRIES
+
+    def get_entry(self, key):
+        with self._lock:
+            return self.entries.get(key)
+
+    def has_entry(self, key):
+        with self._lock:
+            return key in self.entries
+
+    def user_keys(self):
+        with self._lock:
+            return {key for key, entry in self.entries.items() if entry.role == 'user'}
+
+    def message(self, message):
+        entry = ChatEntry(message['message_id'], message['role'], message['text'],
+                          message.get('created_at', 0), message.get('agent_id'),
+                          kind=message.get('kind', 'message'), status=message.get('status', ''),
+                          audience=message.get('audience'), reply_status=message.get('reply_status'),
+                          content_format=message.get('content_format'), response_format=message.get('response_format'))
+        with self._lock:
+            self._merge_final_reply(entry)
+            previous = self.entries.get(entry.key)
+            if previous != entry:
+                version = (previous.version + 1) if previous is not None else 1
+                self.entries[entry.key] = replace(entry, version=version)
+                self.revision += 1
+                self._evict_if_needed()
+
+    def _merge_final_reply(self, entry):
+        if entry.response_format != 'native_text_v2' or entry.kind not in ('dialogue_reply', 'dialogue_error'):
+            return
+        for key, streamed in list(self.entries.items()):
+            if streamed.reply_id != entry.key or not _absorbed_reply(entry.kind, streamed.message_phase):
+                continue
+            if not streamed.text or streamed.text in entry.text:
+                del self.entries[key]
+                self.revision += 1
+            elif streamed.streaming or streamed.stream_outcome != 'not_in_final':
+                self.entries[key] = replace(
+                    streamed,
+                    streaming=False,
+                    stream_outcome='not_in_final',
+                    version=streamed.version + 1,
+                )
+                self.revision += 1
+
+    def notice(self, text, now):
+        with self._lock:
+            self._notices += 1
+            key = f'ui-{self._notices}'
+            self.entries[key] = ChatEntry(key, 'system', text, now, version=1)
+            self.revision += 1
+            self._evict_if_needed()
+
+    def frame(self, frame):
+        payload = frame.get('item')
+        if payload and payload.get('type') in ('reasoning', 'userMessage'):
+            # Older archives contain internal input echoes and reasoning lifecycle items.
+            return
+        item = (payload or {}).get('callId') or frame.get('item_id') or str(frame['seq'])
+        key = frame.get('message_id') or f'{frame["session_id"]}:{item}'
+        with self._lock:
+            if self._absorbed_frame(frame, key):
+                return
+            kind = frame['kind']
+            tool_item = payload and payload.get('type') not in ('contextCompaction', 'plan')
+            tool = kind in ('command', 'output') or tool_item
+            existing = self.entries.get(key)
+            if existing is None:
+                entry = ChatEntry(key, 'assistant', '', frame.get('wall') or 0,
+                                  frame.get('agent_id'), frame.get('expert_id') or 'Plumb',
+                                  kind='tool' if tool else kind)
+            else:
+                entry = replace(existing)
+            if tool and frame.get('command'):
+                entry.command = tool_name(entry.item) if entry.item else frame['command']
+            if tool_item:
+                entry.kind, entry.item = 'tool', _merge_tool_item(entry.item, payload)
+                entry.command = tool_name(entry.item)
+            entry.message_phase = frame.get('message_phase') or entry.message_phase
+            entry.content_format = frame.get('content_format') or entry.content_format
+            entry.response_format = frame.get('response_format') or entry.response_format
+            entry.reply_id = frame.get('reply_id') or entry.reply_id
+            entry.session_id = frame['session_id']
+            entry.turn_id = frame.get('turn_id') or entry.turn_id
+            entry.actor_role = frame.get('role') or entry.actor_role
+            if kind == 'plan' and 'plan' in frame:
+                entry.item = {'type': 'plan', 'plan': frame['plan']}
+            event = frame.get('event', 'completed')
+            entry.streaming = event in ('started', 'delta', 'updated')
+            if kind == 'command':
+                entry.command = tool_name(payload) if tool_item else frame.get('command') or frame.get('text', '')
+            elif tool_item:
+                pass  # Lifecycle payload replaces the prior snapshot; output deltas remain separate.
+            elif event == 'delta':
+                entry.text += frame.get('text', '')
+            else:
+                entry.text = runtime_text(frame)
+            entry.status = frame.get('status') or event
+            entry.exit_code = frame.get('exit_code', entry.exit_code)
+            _host_result_state(entry)
+            self._unmerged_native(entry)
+            entry.version += 1
+            self.entries[key] = entry
+            self._finish_streams(frame)
+            self.revision += 1
+            self._evict_if_needed()
+
+    def _finish_streams(self, frame):
+        outcome = frame.get('text')
+        if (frame['kind'] != 'status' or frame.get('item_id') or frame.get('item')
+                or outcome not in ('completed', 'failed', 'interrupted')):
+            return
+        for key, entry in list(self.entries.items()):
+            if entry.stream_outcome == 'not_in_final':
+                continue
+            native_answer = (entry.response_format == 'native_text_v2' and entry.reply_id
+                             and entry.message_phase not in ('commentary', 'partial_answer'))
+            if (entry.session_id == frame['session_id'] and entry.turn_id == frame.get('turn_id')
+                    and (entry.streaming or native_answer) and entry.kind != 'tool'):
+                self.entries[key] = replace(
+                    entry,
+                    streaming=False,
+                    stream_outcome='turn_completed' if outcome == 'completed' else outcome,
+                    version=entry.version + 1,
+                )
+
+    def _unmerged_native(self, entry):
+        reply = self.entries.get(entry.reply_id)
+        if (reply and reply.response_format == 'native_text_v2'
+                and _absorbed_reply(reply.kind, entry.message_phase)):
+            entry.streaming, entry.stream_outcome = False, 'not_in_final'
+
+    def _absorbed_frame(self, frame, key):
+        reply = self.entries.get(frame.get('reply_id'))
+        if reply is None or reply.response_format != 'native_text_v2':
+            return False
+        previous = self.entries.get(key)
+        phase = frame.get('message_phase') or (previous.message_phase if previous else None)
+        if not _absorbed_reply(reply.kind, phase):
+            return False
+        text = frame.get('text', '')
+        if frame.get('event') == 'delta' and previous:
+            text = previous.text + text
+        if text and text not in reply.text:
+            return False
+        if key in self.entries:
+            del self.entries[key]
+            self.revision += 1
+        return True
+
+    def _evict_if_needed(self):
+        cap = self.MAX_ENTRIES
+        if cap <= 0:
+            return
+        if cap != self._last_cap:
+            self._evict_limit = cap
+            self._last_cap = cap
+        elif self._evict_limit < cap:
+            self._evict_limit = cap
+        if len(self.entries) <= self._evict_limit:
+            return
+        target = max(0, cap - max(1, cap // 10))
+        need = len(self.entries) - target
+        if need <= 0:
+            return
+        tiers = ([], [], [], [])
+        for key, entry in self.entries.items():
+            if entry.streaming:
+                continue
+            if entry.kind == 'tool':
+                tiers[2 if tool_failed(entry) else 0].append((entry.created_at or 0, key))
+            elif entry.kind in ('status', 'plan') and not entry.key.endswith(':connection'):
+                tiers[1].append((entry.created_at or 0, key))
+            elif entry.role == 'assistant' and entry.kind == 'message' and expert_entry(entry):
+                tiers[3].append((entry.created_at or 0, key))
+        evicted = 0
+        for bucket in tiers:
+            if evicted >= need:
+                break
+            if not bucket:
+                continue
+            bucket.sort(key=lambda item: item[0])
+            for _created, key in bucket[:need - evicted]:
+                self.entries.pop(key, None)
+                evicted += 1
+        if len(self.entries) > cap:
+            self._evict_limit = len(self.entries) + max(1, cap // 10)
+        else:
+            self._evict_limit = cap
+
+    def visible(self, agent_id=None, *, details=False):
+        with self._lock:
+            cache_key = (self.revision, len(self.entries))
+            if self._visible_cache_key != cache_key:
+                sorted_all = sorted(self.entries.values(), key=lambda entry: entry.created_at)
+                visible_main = []
+                by_agent = {}
+                for entry in sorted_all:
+                    if _main_entry(entry):
+                        visible_main.append(entry)
+                    if entry.agent_id:
+                        by_agent.setdefault(entry.agent_id, []).append(entry)
+                self._sorted_all = sorted_all
+                self._visible_main = visible_main
+                self._by_agent = by_agent
+                self._visible_cache_key = cache_key
+            if agent_id:
+                return list(self._by_agent.get(agent_id, ()))
+            if details:
+                return list(self._sorted_all)
+            return list(self._visible_main)
+
+
+def _merge_tool_item(previous, current):
+    merged = {**(previous or {}), **current}
+    if (previous and previous.get('origin') == 'host' and 'result' in previous
+            and current.get('origin') != 'host'):
+        # Codex may echo only the lifecycle. Its empty payload must not erase a host receipt.
+        merged.update({key: previous[key] for key in ('origin', 'result', 'arguments', 'tool', 'status', 'success')
+                       if key in previous})
+    return merged
+
+
+def _host_result_state(entry):
+    if not entry.item or entry.item.get('origin') != 'host' or 'result' not in entry.item:
+        return
+    result = entry.item['result']
+    entry.streaming = False
+    entry.status = result.get('status') or entry.item.get('status') or entry.status
+    entry.exit_code = result.get('exit_code', entry.exit_code)
+
+
+def _absorbed_reply(kind, phase):
+    return kind == 'dialogue_error' or kind == 'dialogue_reply' and phase not in ('commentary', 'partial_answer')
+
+
+def _main_entry(entry):
+    if entry.role in ('user', 'system') or entry.kind == 'error':
+        return True
+    if entry.kind == 'tool':
+        return tool_failed(entry)
+    if entry.kind == 'status':
+        return entry.key.endswith(':connection')
+    return not expert_entry(entry)
+
+
+def tool_name(item):
+    name = item.get('tool') or item.get('name') or item['type']
+    labels = {'plumb_lab_material': '读取安装包', 'plumb_lab_read': '读取远程文件',
+              'plumb_lab_inspect': '检查远程目录', 'plumb_lab_run': '执行 SSH 命令',
+              'plumb_lab_prepare': '准备运行环境', 'plumb_lab_upload': '上传研究材料',
+              'plumb_lab_verify': '检查服务就绪', 'plumb_environment_record': '记录环境进度',
+              'plumb_docs_read': '读取安装资料', 'dynamicToolCall': '工具调用',
+              'plumb_observations': '检索已有观测',
+              'plumb_session_read': '读取本会话材料',
+              'plumb_artifact_submit': '暂存交付文件', 'plumb_prerequisite_request': '申请前置准备',
+              'plumb_prerequisite_execute': '执行前置准备',
+              'plumb_dialogue_assess': '评估消息意图',
+              'commandExecution': '执行命令', 'fileChange': '更新文件'}
+    title = labels.get(name, name)
+    args = item.get('arguments')
+    if isinstance(args, dict) and name in ('plumb_lab_material', 'plumb_lab_read', 'plumb_lab_inspect'):
+        path = args.get('member') or args.get('path') or ''
+        if isinstance(path, str) and path:
+            title += '：' + path.rstrip('/').rsplit('/', 1)[-1]
+    return title
+
+
+def tool_action(entry):
+    if entry.item:
+        return tool_name(entry.item)
+    command = entry.command.splitlines()[0] if entry.command else '工具调用'
+    if command.startswith('lab '):
+        return tool_name({'type': 'dynamicToolCall', 'tool': 'plumb_lab_' + command.split()[1]})
+    return '工具调用' if command == 'dynamicToolCall' else command
+
+
+def entry_title(entry):
+    if entry.role == 'user':
+        target = f' → {entry.agent_id}' if entry.agent_id else ''
+        if entry.audience == 'lead':
+            target = ''
+        badge = {'queued': ' · 已排队', 'delivered': ' · 已投递',
+                 'assessed': ' · 已评估', 'recorded': ' · 仅记录',
+                 'cancelled': ' · 未处理，已取消'}.get(entry.status, '')
+        if entry.reply_status:
+            badge = {'queued': ' · 等待回复', 'answering': ' · 正在回复', 'waiting': ' · 等待 Leader',
+                     'answered': ' · 已回复', 'failed': ' · 回复失败', 'dismissed': ' · 已跳过',
+                     'needs_clarification': ' · 等待补充'}.get(entry.reply_status, '')
+        return '你' + target + badge
+    if entry.role == 'system':
+        return '系统'
+    if entry.kind == 'summary':
+        return '研究总结'
+    if entry.kind in ('status', 'error') and not expert_entry(entry):
+        return '研究状态'
+    title = short_expert_title(entry.label)
+    if expert_entry(entry) and entry.agent_id:
+        title += f' · {entry.agent_id}'
+    if entry.stream_outcome == 'not_in_final':
+        return title + ' · 未归并的过程正文'
+    if entry.stream_outcome in ('failed', 'interrupted'):
+        return title + ' · 本轮未完成的已观察正文'
+    if entry.stream_outcome == 'turn_completed':
+        return title + ' · 本轮已结束的过程正文'
+    return title + (' · 正在回复' if entry.streaming and entry.kind == 'message' else '')
+
+
+def tool_text(entry, expanded=False):
+    failed = tool_failed(entry)
+    state = '执行失败' if failed else ('执行中' if entry.streaming else '工具已返回')
+    title = tool_action(entry)
+    if not expanded:
+        return f'› {state} · {title}\n  在专家过程中选中此项，按 Enter 展开完整记录'
+    result = '\n\n' + entry.text if entry.text else ''
+    if entry.item is not None:
+        result += '\n\n' + json.dumps(entry.item, ensure_ascii=False, indent=2)
+    code = f'\n\n退出码：{entry.exit_code}' if entry.exit_code is not None else ''
+    return entry.command + result + code
+
+
+def plain_entries(entries, *, expanded=False):
+    blocks = []
+    for entry in entries:
+        body = tool_text(entry, expanded) if entry.kind == 'tool' else entry.text
+        if entry.role == 'assistant' and entry.kind == 'message' and entry.content_format != 'plain_text':
+            body = public_message(body, streaming=entry.streaming)
+        blocks.append(entry_title(entry) + '\n' + body)
+    return '\n\n'.join(blocks)

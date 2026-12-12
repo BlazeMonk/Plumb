@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "experts": {
+    "api_extractor": {
+      "name": "全量接口收集专家",
+      "purpose": "从完整还原的业务代码中清点所有真正暴露到网络的接口资产，并排除仅本地监听且无外层入口的路径。"
+    },
+    "auth_auditor": {
+      "name": "安全加固绕过方案专家",
+      "purpose": "把目标内全部安全加固定位到具体控制代码，并输出可实测的目标专属绕过方案。"
+    },
+    "auth_rce_expert": {
+      "name": "认证RCE专家",
+      "purpose": "利用全部已验漏洞和攻击链输出，构造登录状态到服务端命令执行的可复现最小闭环。"
+    },
+    "binary_exploit_architect": {
+      "name": "二进制利用链设计专家",
+      "purpose": "把内存原语转换成逐级增益、可验证、可拆分的原生利用蓝图。"
+    },
+    "binary_symbol_resolver": {
+      "name": "二进制地址与符号规划专家",
+      "purpose": "把稳定锚点转换成模块基址、关键表和目标函数的运行期解析计划。"
+    },
+    "bypass_tester": {
+      "name": "安全加固绕过专家",
+      "purpose": "在授权 lab 内逐条实测安全加固绕过方案，并交付可复测的绕过证据与脚本。"
+    },
+    "chain_analyst": {
+      "name": "攻击链构造专家",
+      "purpose": "把已验漏洞、已验绕过、硬编码材料与真实运行态组合成按漏洞族分组的完整利用链或明确缺口。"
+    },
+    "code_restorer": {
+      "name": "二进制代码还原专家",
+      "purpose": "把二进制、加密或混淆制品还原成结构清晰且可继续分析的多文件源码树。"
+    },
+    "conductor": {
+      "name": "产品研究总控专家",
+      "purpose": "根据真实研究缺口调度全链路专家，把每个目标产品推进到后端未授权 RCE 或完整不可达结论。"
+    },
+    "cred_config_hunter": {
+      "name": "硬编码凭据收集专家",
+      "purpose": "完整收集目标产品内系统、业务、token、证书、license 等硬编码身份与秘密材料，并给出可回溯证据。"
+    },
+    "deployment_engineer": {
+      "name": "部署专家",
+      "purpose": "按部署配方在实验环境中稳定启动目标产品，并证明安装流程、基础功能和服务运行正常。"
+    },
+    "dynamic_prober": {
+      "name": "动态验证测试专家",
+      "purpose": "把漏洞候选和原生利用阶段契约逐点放到授权 lab 中验证，产出 exists、not_exists 或 inconclusive 的机器证据。"
+    },
+    "env_doctor": {
+      "name": "实验机器修复医生",
+      "purpose": "修复机器运行问题，或按预部署蓝图指名候选补齐 QEMU/容器与基础 OS/rootfs，并复测可回归。"
+    },
+    "env_restorer": {
+      "name": "实验环境清理交接专家",
+      "purpose": "在产品安全研究完成后清理实验环境，并交付清理结论与可快速拉起的启动、关停文档。"
+    },
+    "extractor": {
+      "name": "提取与逆向专家",
+      "purpose": "从目标产品运行时或制品中提取完整后端代码、制品和相关依赖，并排除与目标服务无关的文件。"
+    },
+    "free_auditor": {
+      "name": "通用自由深度审计专家",
+      "purpose": "结合运行态配置、物化只读源码树与路由表开展跨漏洞族深度源码审计，直击未授权 RCE、认证绕过、反序列化、注入与文件读写等高价值候选点。"
+    },
+    "heap_layout_planner": {
+      "name": "堆布局与对象回收规划专家",
+      "purpose": "把内存原语转换成分对象、分时序、可验证的堆回收与布局计划。"
+    },
+    "poc_author": {
+      "name": "RCE PoC 固化专家",
+      "purpose": "把已打通的后端 RCE 链固化成稳定、可重复执行 command 的目标专属 PoC 脚本。"
+    },
+    "predeploy_planner": {
+      "name": "预部署选机与工具准备专家",
+      "purpose": "选定唯一实验机器，确保所需 Docker 或 QEMU/qemu-img 已可用；缺失时在选定机器直接安装并复测，然后移交给部署专家。"
+    },
+    "remote_oracle_planner": {
+      "name": "远程原语与观测规划专家",
+      "purpose": "为远程二进制利用规划逐请求推进、可恢复、可判定的原语观测序列。"
+    },
+    "report_compliance": {
+      "name": "合规审查专家",
+      "purpose": "证明最终报告是否满足语言、个人信息、我方秘密、披露时序、公开度、来源可核与引用结构约束。"
+    },
+    "report_writer": {
+      "name": "报告撰写专家",
+      "purpose": "把已验证证据装配成读者能独立理解、复核和复现的最终技术报告。"
+    },
+    "review_attack_validator": {
+      "name": "机器触发验证专家",
+      "purpose": "在目标环境的机器上真实重放指定行为，并明确判定 yes_on_target、no_on_target 或 unknown。"
+    },
+    "review_falsifier": {
+      "name": "结论证伪专家",
+      "purpose": "以反驳挑战视角审查具体漏洞结论和攻击链结论，明确输出结论是否成立、驳回理由和下一步分析专家。"
+    },
+    "review_merge_auditor": {
+      "name": "根因合并审计专家",
+      "purpose": "判定已产出漏洞中哪些根因相同可合并，说明共同根因、覆盖修复面和不能合并的边界。"
+    },
+    "review_oracle": {
+      "name": "异构第二意见专家",
+      "purpose": "以异构模型和有限 handoff，逐问给出可回溯的外部第二意见。"
+    },
+    "review_reanalyst": {
+      "name": "独立再分析专家",
+      "purpose": "在不读前序结论的前提下，从原始材料独立重建指定分析，并输出独立结果与分歧点。"
+    },
+    "runtime_object_forger": {
+      "name": "运行时对象伪造专家",
+      "purpose": "构造与目标运行时结构一致、可自然消费、可验证的伪造对象方案。"
+    },
+    "sca_analyst": {
+      "name": "供应链分析专家",
+      "purpose": "完整清点目标产品应用、运行时、native、OS 容器和随包工具的供应链版本与已知漏洞映射。"
+    },
+    "surface_mapper": {
+      "name": "运行时攻击面梳理专家",
+      "purpose": "把目标产品真实功能域映射到运行时可访问的网络入口，形成完整攻击面地图。"
+    },
+    "unauth_identity_harvester": {
+      "name": "未授权身份收割专家",
+      "purpose": "利用已验漏洞与链路在常规运行环境中获得一个被目标服务真实接受的合法身份。"
+    },
+    "vuln_admin_surface": {
+      "name": "管理面/调试面滥用专家",
+      "purpose": "在源码中定位管理面与调试面里可控的敏感操作、状态修改和特权入口，并产出静态候选与验证设计。"
+    },
+    "vuln_authz_horizontal": {
+      "name": "水平越权专家",
+      "purpose": "在资源访问与归属判定的交叉点上定位同层级身份跨对象访问的后端越权候选。"
+    },
+    "vuln_authz_vertical": {
+      "name": "垂直越权专家",
+      "purpose": "在角色、权限与资源等级匹配逻辑中定位跨权级访问候选。"
+    },
+    "vuln_business_logic": {
+      "name": "业务逻辑与竞态专家",
+      "purpose": "定位目标业务流程中的状态迁移、竞态、重复步骤和规则滥用等逻辑漏洞候选。"
+    },
+    "vuln_code_exec": {
+      "name": "代码与命令执行专家",
+      "purpose": "定位外部输入到达解释器、模板、命令构造点或运行时 action/调度描述符后的服务端代码执行候选。"
+    },
+    "vuln_crypto_misuse": {
+      "name": "加密误用专家",
+      "purpose": "定位加密算法、随机数、签名、证书和完整性校验中的实现错误候选。"
+    },
+    "vuln_deserialization": {
+      "name": "反序列化专家",
+      "purpose": "定位反序列化入口、gadget 链候选，并把命中内存生命周期的点移交给内存原语专家。"
+    },
+    "vuln_file_access": {
+      "name": "文件读写与包含专家",
+      "purpose": "定位路径拼接与规范化中的文件读取、写入或包含错误候选。"
+    },
+    "vuln_http_protocol": {
+      "name": "HTTP 协议与路由解析专家",
+      "purpose": "定位请求解析、反代与后端的语义差异，产出协议路由绕过候选。"
+    },
+    "vuln_mem_primitive": {
+      "name": "内存读写原语专家",
+      "purpose": "定位内存读、写、越界或释放原语，并给出后续利用所需的静态条件。"
+    },
+    "vuln_object_injection": {
+      "name": "对象注入与动态派发专家",
+      "purpose": "定位请求绑定、反射、动态类型/方法/构造器派发和对象属性注入面，以及可达的属性、方法或构造器副作用候选。"
+    },
+    "vuln_protocol_auth": {
+      "name": "协议认证与握手专家",
+      "purpose": "在非 HTTP 与自定义协议握手中定位不可信能力协商或状态污染导致的服务端认证绕过候选。"
+    },
+    "vuln_rop_chain": {
+      "name": "ROP 利用链构造专家",
+      "purpose": "在二进制中定位控制流劫持和返回导向链可用的 gadget、寄存器与约束条件。"
+    },
+    "vuln_route_bypass": {
+      "name": "路由绕过专家",
+      "purpose": "定位路由解析差异、保护声明与实际命中 handler 之间的服务端路由绕过候选。"
+    },
+    "vuln_sandbox_app": {
+      "name": "应用层沙箱逃逸专家",
+      "purpose": "定位应用层沙箱中权限声明、隔离边界和逃生接口的差集候选。"
+    },
+    "vuln_sandbox_runtime": {
+      "name": "运行环境沙箱逃逸专家",
+      "purpose": "定位运行环境沙箱中的挂载、系统调用和进程隔离边界逃逸候选。"
+    },
+    "vuln_server_injection": {
+      "name": "服务端其他注入专家",
+      "purpose": "定位 LDAP、XPath、SMTP、CRLF、log、JNDI 等服务端解释器后的其他注入候选。"
+    },
+    "vuln_sqli": {
+      "name": "数据库注入专家",
+      "purpose": "定位数据库查询构造、拼接和 ORM 绕过导致注入的静态候选。"
+    },
+    "vuln_ssrf": {
+      "name": "服务端请求伪造专家",
+      "purpose": "定位服务端自定义出站 URL、内网接口访问和校验绕过的 SSRF 候选。"
+    },
+    "vuln_xxe_xml": {
+      "name": "XML 处理专家",
+      "purpose": "定位 XML 解析器、实体加载和外部资源读取中的 XXE 或 XML 注入候选。"
+    }
+  }
+}

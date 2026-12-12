@@ -1,0 +1,70 @@
+{
+  "_comment": "Copy to <PLUMB_WORKSPACE>/plumb.json. Replace placeholders before selecting a model or enabling services and compute. Fill the SSH password directly in compute.nodes.lab.auth.password. Model and service keys accept text, {env: NAME}, or {file: absolute_path}. Only Responses HTTP/SSE model endpoints are supported.",
+  "scheduling": {
+    "max_inflight": 32,
+    "max_inflight_per_task": 4
+  },
+  "models": {
+    "default": "official",
+    "app_server": {
+      "initialize_timeout_s": 180,
+      "rpc_timeout_s": 30,
+      "max_starting": 4
+    },
+    "providers": {
+      "official": {},
+      "custom": {
+        "protocol": "responses",
+        "base_url": "https://YOUR_MODEL_PROVIDER/v1",
+        "model": "YOUR_MODEL_NAME",
+        "api_key": {"env": "PLUMB_MODEL_API_KEY"}
+      }
+    }
+  },
+  "compute": {
+    "default": null,
+    "nodes": {
+      "lab": {
+        "host": "192.0.2.10",
+        "port": 22,
+        "user": "root",
+        "auth": {"password": ""},
+        "python": "python3",
+        "remote_root": "/opt/plumb-lab",
+        "product_dir": "/product",
+        "dedicated": true,
+        "authorized": false,
+        "allow_setup": false,
+        "preparation_tools": {
+          "cfr": {"path": "/opt/plumb/preparation-tools/cfr-0.152/cfr-0.152.jar", "version": "0.152"},
+          "ilspy": {"path": "/opt/plumb/preparation-tools/ilspycmd-9.1.0.7988-current/ilspycmd", "version": "9.1.0.7988"}
+        }
+      }
+    }
+  },
+  "services": {
+    "fofa": {
+      "enabled": false,
+      "api_key": {"env": "PLUMB_FOFA_KEY"},
+      "base_url": "https://fofa.info",
+      "full": false
+    },
+    "shodan": {
+      "enabled": false,
+      "api_key": {"env": "PLUMB_SHODAN_KEY"},
+      "base_url": "https://api.shodan.io"
+    },
+    "yescaptcha": {
+      "enabled": false,
+      "api_key": {"env": "PLUMB_YESCAPTCHA_KEY"},
+      "base_url": "https://api.yescaptcha.com"
+    }
+  },
+  "research": {
+    "read_roots": [],
+    "default_node": null,
+    "environment_preparation": "auto",
+    "external_services": [],
+    "captcha_allowed_origins": []
+  }
+}

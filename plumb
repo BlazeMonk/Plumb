@@ -1,0 +1,27 @@
+#!/bin/sh
+# Use the project environment while preserving the caller's task directory.
+PLUMB_CLI_ROOT=$(CDPATH= cd "$(dirname "$0")" && pwd)
+PLUMB_PYTHON="$PLUMB_CLI_ROOT/.venv313/bin/python"
+if [ ! -x "$PLUMB_PYTHON" ]; then
+    PLUMB_PYTHON="$PLUMB_CLI_ROOT/.venv/bin/python"
+fi
+if [ ! -x "$PLUMB_PYTHON" ]; then
+    PLUMB_PYTHON=$(command -v python3.13 2>/dev/null || true)
+fi
+if [ -z "$PLUMB_PYTHON" ] || [ ! -x "$PLUMB_PYTHON" ]; then
+    PLUMB_PYTHON=$(command -v python3 2>/dev/null || true)
+fi
+if [ -z "$PLUMB_PYTHON" ] || [ ! -x "$PLUMB_PYTHON" ]; then
+    echo "plumb: python3.13 or python3 executable not found." >&2
+    exit 1
+fi
+PYTHON_PATH="$PLUMB_CLI_ROOT/backend/src"
+case ":${PYTHONPATH:-}:" in
+  *":$PYTHON_PATH:"*) ;;
+  *) PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PYTHON_PATH" ;;
+esac
+export PYTHONPATH
+if [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+    exec arch -arm64 "$PLUMB_PYTHON" -m plumb.cli.main "$@"
+fi
+exec "$PLUMB_PYTHON" -m plumb.cli.main "$@"

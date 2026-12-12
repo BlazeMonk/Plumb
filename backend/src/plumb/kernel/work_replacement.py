@@ -1,0 +1,394 @@
+"""Correct terminal work explicitly without resetting its contract or historical attempts."""
+
+from dataclasses import replace
+
+from plumb.contracts.environment import work_purpose
+from plumb.kernel import statuses
+from plumb.contracts.plan import new_acceptance_problem
+from plumb.kernel.store import Stored
+from plumb.kernel.work_dependencies import dependency_problem
+from plumb.kernel.direct_materials import replaceable_unstarted, replacement_dependencies_problem
+from plumb.kernel.replacement_failures import replacement_failure_problem
+from plumb.kernel.audit_acceptance import source_acceptance
+from plumb.kernel.review_protocol_recovery import protocol_replacement_problem, bind_review_successor
+
+
+def _is_exit_review(work):
+    return bool(work.exit_review_for and work.parent_delivery and work.exit_review_delivery)
+
+
+def _exit_gate_acceptance(work):
+    """Turn a legacy work order's persisted expert gate into judgable acceptance criteria.
+
+    Some imported/debug work orders were materialized with ``acceptance=()`` even though their
+    ``expert_exit_gate`` already contains the concrete success assertions. A replacement must not
+    deadlock merely because the legacy source row forgot to copy those criteria into ``acceptance``.
+    """
+    return tuple(
+        item['assert'] for item in work.expert_exit_gate.get('items', ())
+        if isinstance(item, dict) and item.get('assert')
+    )
+
+
+def _effective_acceptance(store, work, requested=()):
+    if _is_exit_review(work):
+        return source_acceptance(store, work)
+    if work.acceptance:
+        return tuple(work.acceptance)
+    # A persisted exit gate remains authoritative when a legacy row omitted acceptance.
+    return _exit_gate_acceptance(work) or tuple(requested)
+
+
+def _replaceable_optional_controller_wait(store, source) -> bool:
+    """Narrowly permit replacing a WAITING(external_input) WO backed ONLY by optional controller_config."""
+    if source.status != statuses.WAITING or source.waiting_for != 'external_input':
+        return False
+    from plumb.kernel.external_input import (
+        SCOPE_CONTROLLER_CONFIG_OPTIONAL,
+        work_external_input_scope,
+    )
+
+    scope_info = work_external_input_scope(store, source.task_id, source.work_order_id)
+    return scope_info.get('dependency_scope') == SCOPE_CONTROLLER_CONFIG_OPTIONAL
+
+
+def replacement_problem(store, task_id, proposal, *, immutable_inputs=False):
+    if not proposal.replacement_of:
+        return _missing_replacement(store, task_id, proposal)
+    if proposal.work_order_id or immutable_inputs:
+        return 'Replacement must be a new open-research work order, not reuse or a fixed input batch.'
+    stored = store.load_work_order(proposal.replacement_of)
+    if not stored or stored.record.task_id != task_id:
+        return 'replacement_of must identify existing blocked work in this Task.'
+    source = stored.record
+    from plumb.kernel.goal_review import request_for_work
+
+    if request_for_work(store, source):
+        return ('Goal verification owns a registered host responsibility; ordinary replacement '
+                'cannot inherit it. The host handles protocol successors under the frozen Goal.')
+    if (source.status != statuses.BLOCKED
+            and not replaceable_unstarted(store, source, proposal)
+            and not _replaceable_optional_controller_wait(store, source)):
+        return 'Replacement requires blocked work or an explicit original-material correction before its first attempt.'
+    if not _is_exit_review(source) and (source.exit_review_for or source.parent_delivery):
+        return 'Only blocked original author work may be explicitly replaced.'
+    if not proposal.replacement_reason.strip():
+        return 'Replacement requires the concrete corrected capability or prerequisite basis.'
+    from plumb.kernel.material_input_state import MATERIAL_WAITS
+
+    if source.waiting_for in MATERIAL_WAITS and not source.attempts:
+        return ('Material admission is an unstarted host responsibility. Keep this work identity; '
+                'accepted input publication or explicit continuation rechecks its exact condition. '
+                'A replacement_reason cannot repair missing material or change its frozen contract.')
+    if problem := replacement_failure_problem(store, source):
+        return problem
+    if problem := protocol_replacement_problem(store, source):
+        return problem
+    if problem := _replacement_contract_problem(store, source, proposal):
+        return problem
+    if problem := replacement_dependencies_problem(store, source, proposal):
+        return problem
+    if source.work_order_id in proposal.depends_on:
+        return 'Replacement cannot wait for the blocked contract it replaces.'
+    if any(not any(_preserves_requirement(old, new) for new in proposal.material_requirements)
+           for old in source.material_requirements):
+        return 'Replacement cannot weaken the original required source scope, representation or coverage.'
+    if any(row.record.replacement_of == source.work_order_id for row in store.list_work_orders(task_id)):
+        return 'This work already has an explicit replacement; correct that successor instead.'
+    return _rebind_problem(store, task_id, source, proposal)
+
+
+def _replacement_contract_problem(store, source, proposal):
+    try:
+        acceptance = _effective_acceptance(store, source)
+    except ValueError as error:
+        return str(error)
+    if not acceptance:
+        if problem := new_acceptance_problem(proposal.acceptance):
+            return f'Replacement {problem[0]}: {problem[1]}'
+    acceptance = acceptance or tuple(proposal.acceptance)
+    original = (source.goal, source.expert_id, acceptance, source.targets, source.operation,
+                work_purpose(source))
+    requested = (proposal.goal, proposal.profile_id, proposal.acceptance, proposal.targets,
+                 proposal.operation, proposal.purpose)
+    if original != requested:
+        names = ('goal', 'profile_id', 'acceptance', 'targets', 'operation', 'purpose')
+        changed = [name for name, old, new in zip(names, original, requested) if old != new]
+        return ('Replacement changes frozen fields: ' + ', '.join(changed) + '. '
+                'Use replacement_of and replacement_reason with empty goal/profile_id/acceptance '
+                'to inherit the original contract; put corrective instructions in replacement_reason.')
+    return ''
+
+
+def inherit_replacement(store, task_id, proposal):
+    if not proposal.replacement_of:
+        return proposal
+    stored = store.load_work_order(proposal.replacement_of)
+    if not stored or stored.record.task_id != task_id:
+        return proposal
+    try:
+        acceptance = _effective_acceptance(store, stored.record, proposal.acceptance)
+    except ValueError:
+        # Leave this proposal unchanged so replacement_problem returns the precise diagnostic.
+        return proposal
+    # Full replacement rows remain allowed for providers that always populate the legacy schema.
+    # They must restate the source identity exactly; mismatched values stay untouched so the
+    # replacement gate can reject a frozen-field change below.
+    if proposal.goal or proposal.profile_id or proposal.acceptance:
+        if proposal.goal and proposal.goal != stored.record.goal:
+            return proposal
+        if proposal.profile_id and proposal.profile_id != stored.record.expert_id:
+            return proposal
+        if proposal.acceptance and proposal.acceptance != acceptance:
+            return proposal
+        if proposal.operation != stored.record.operation:
+            return proposal
+    if (proposal.targets or proposal.purpose or proposal.independent_reason
+            or proposal.depends_on or proposal.material_requirements or proposal.production_kind):
+        return proposal
+    work = stored.record
+    return replace(proposal, goal=work.goal, profile_id=work.expert_id, acceptance=acceptance,
+        targets=work.targets, operation=work.operation, purpose=work_purpose(work),
+        depends_on=work.depends_on, material_requirements=work.material_requirements,
+        production_kind=work.production_kind,
+        port_bindings=dict(proposal.port_bindings or work.port_bindings or {}))
+
+
+def _missing_replacement(store, task_id, proposal):
+    if proposal.replacement_reason or proposal.rebind_dependents:
+        return 'replacement_reason/rebind_dependents require replacement_of.'
+    if proposal.work_order_id:
+        return ''
+    for stored in store.list_work_orders(task_id):
+        work = stored.record
+        if work.status != statuses.BLOCKED or work.exit_review_for:
+            continue
+        if (work.goal, work.expert_id, work.acceptance, work.targets, work.operation) == (
+                proposal.goal, proposal.profile_id, proposal.acceptance, proposal.targets, proposal.operation):
+            return 'This original contract is blocked; correcting it requires an explicit replacement_of relationship.'
+    return ''
+
+
+def _preserves_requirement(old, new):
+    return (set(old['source_scope']) <= set(new['source_scope'])
+            and old['representation'] == new['representation']
+            and old.get('access') == new.get('access')
+            and set(old['coverage']) <= set(new['coverage'])
+            and set(old['criterion_ids']) <= set(new['criterion_ids']))
+
+
+def _rebind_problem(store, task_id, source, proposal):
+    if len(set(proposal.rebind_dependents)) != len(proposal.rebind_dependents):
+        return 'rebind_dependents must contain distinct consumer work IDs.'
+    for identifier in proposal.rebind_dependents:
+        stored = store.load_work_order(identifier)
+        if not stored or stored.record.task_id != task_id:
+            return 'Rebound consumers must belong to this Task.'
+        work = stored.record
+        if _is_exit_review(source):
+            if (identifier != source.exit_review_for or work.status != statuses.WAITING
+                    or work.waiting_for != 'exit_gate_review'):
+                return 'Review replacement may only rebind the waiting source work.'
+            continue
+        if (work.status not in (statuses.WAITING, statuses.PENDING)
+                or source.work_order_id not in work.depends_on
+                or work.exit_review_for):
+            return 'Rebind requires a waiting or pending non-audit consumer with an existing dependency on the blocked source.'
+        # Adding consumer -> replacement must not point back through its upstreams.
+        problem = dependency_problem(store, task_id, identifier, proposal.depends_on)
+        if problem:
+            return problem
+    return ''
+
+
+def replacement_work(store, proposed, proposal):
+    if not proposal.replacement_of:
+        return proposed
+    source = store.load_work_order(proposal.replacement_of).record
+    if problem := protocol_replacement_problem(store, source):
+        raise ValueError(problem)
+    review_fields = {}
+    if _is_exit_review(source):
+        review_fields = {
+            'acceptance': source_acceptance(store, source),
+            'parent_delivery': source.parent_delivery,
+            'exit_review_for': source.exit_review_for,
+            'exit_review_attempt': source.exit_review_attempt,
+            'exit_review_delivery': source.exit_review_delivery,
+            'exit_review_artifact_refs': source.exit_review_artifact_refs,
+        }
+    return replace(proposed, replacement_of=source.work_order_id,
+        replacement_reason=proposal.replacement_reason, inputs=replacement_inputs(store, source),
+        research_stage=source.research_stage, research_questions=source.research_questions,
+        research_subjects=source.research_subjects, research_required_inputs=source.research_required_inputs,
+        expert_exit_gate=source.expert_exit_gate, artifact_contract=source.artifact_contract,
+        acceptance_scope=source.acceptance_scope,
+        expert_forbidden=source.expert_forbidden, material_dependencies=source.material_dependencies,
+        profile_source_session_id=_profile_session(store, source), **review_fields)
+
+
+def replacement_inputs(store, source):
+    """Return a replacement author's effective assigned-evidence inputs.
+
+    An exit-review protocol failure does not invalidate the author's bytes. A replacement
+    author must be able to re-register those bytes without re-running research or searching
+    the lab host for a file that exists only in the host evidence store. Existing successors
+    created before this rule are also patched at task-pack assembly by walking their frozen
+    replacement ancestry.
+    """
+    inputs, seen = [], set()
+    current = source
+    while current and current.work_order_id not in seen:
+        seen.add(current.work_order_id)
+        inputs.extend(current.inputs)
+        if current.waiting_for == 'exit_review_format_blocked':
+            for delivery in store.list_deliveries_for_work_order(current.work_order_id):
+                if (delivery.get('attempt') == current.attempts
+                        and delivery.get('disposition') == 'review_required'
+                        and not delivery.get('source_delivery_id') and delivery.get('session_id')):
+                    inputs.extend(row['artifact_ref'] for row in delivery.get('artifacts', ())
+                                  if row.get('artifact_ref'))
+                    inputs.append(f"{delivery['session_id']}-artifact-manifest")
+                    break
+        if not current.replacement_of:
+            break
+        stored = store.load_work_order(current.replacement_of)
+        current = stored.record if stored and stored.record.task_id == source.task_id else None
+    return tuple(dict.fromkeys(inputs))
+
+
+def replacement_input_work(store, work):
+    """Assemble the effective input view without mutating the persisted work row."""
+    return work if not work.replacement_of else replace(work, inputs=replacement_inputs(store, work))
+
+
+def _profile_session(store, source):
+    if source.profile_source_session_id:
+        return source.profile_source_session_id
+    sessions = [body for _, body, _ in store._repo.list_collection('sessions',
+                work_order_id=source.work_order_id) if not body.get('repair_of_session_id')]
+    return sessions[-1]['session_id'] if sessions else ''
+
+
+def replacement_profile_entry(store, work, entry):
+    if not work.replacement_of:
+        return entry
+
+    static_audit = work.artifact_contract.get('static_audit', {})
+    rebase = static_audit.get('contract_rebase') if isinstance(static_audit, dict) else None
+    if rebase and rebase.get('kind') == 'static_audit_coverage_policy':
+        # The first bind froze the migrated profile.  Dispatch, session preparation, and
+        # every later retry resolve that same profile; a missing historical session pointer
+        # cannot cause a fallback to the live supply.
+        frozen_path = rebase.get('profile_path')
+        if not isinstance(frozen_path, str) or not frozen_path:
+            raise ValueError('Migrated semantic-coverage replacement has no frozen profile path.')
+        return {**entry, 'path': frozen_path}
+    if not work.profile_source_session_id:
+        return entry
+
+    first_unstarted = (
+        work.status == 'pending' and work.attempts == 0
+        and not store._repo.list_collection('sessions', work_order_id=work.work_order_id)
+    )
+    if first_unstarted:
+        stored_source = store.load_work_order(work.replacement_of)
+        source_static = (stored_source.record.artifact_contract.get('static_audit', {})
+                         if stored_source else {})
+        inherited_policy = source_static.get('coverage_policy') or {
+            'version': 1, 'unit': 'interface_identity', 'required_sub_item_ids': []}
+        from plumb.kernel.expert_policy import expert_policy
+        current_policy = expert_policy(entry).get('static_audit_coverage', {})
+        if (current_policy.get('unit') in ('method_family', 'semantic_unit')
+                and inherited_policy.get('unit') == 'interface_identity'
+                and source_static.get('schema')):
+            # A one-way interface-to-semantic-coverage profile migration may read the
+            # current profile only before the first execution.
+            return entry
+
+    if not work.profile_source_session_id:
+        return entry
+    task = store.load_task(work.task_id).record
+    directory = store.sessions_root / task.product_id / work.task_id / work.profile_source_session_id
+    return {**entry, 'path': str(directory)}
+
+def rebind_consumers(store, ids, replacement, proposal):
+    _close_replaced_queue(store, ids, replacement, proposal)
+    if replacement.replacement_of and replacement.exit_review_for:
+        bind_review_successor(store, ids, replacement)
+    target_ids = list(proposal.rebind_dependents)
+    if not target_ids and replacement.replacement_of and not _is_exit_review(replacement):
+        for row in store.list_work_orders(replacement.task_id):
+            cand = row.record
+            if (cand.work_order_id == replacement.work_order_id
+                    or cand.exit_review_for
+                    or cand.status not in (statuses.WAITING, statuses.PENDING)):
+                continue
+            has_dep = (
+                replacement.replacement_of in cand.depends_on
+                or any(md.get('work_order_id') == replacement.replacement_of
+                       for md in cand.material_dependencies)
+            )
+            if not has_dep:
+                continue
+            if not dependency_problem(store, replacement.task_id, cand.work_order_id, replacement.depends_on):
+                target_ids.append(cand.work_order_id)
+
+    for identifier in target_ids:
+        stored = store.load_work_order(identifier)
+        if stored is None:
+            continue
+        if _is_exit_review(replacement) and identifier == replacement.exit_review_for:
+            continue
+        work = stored.record
+        upstreams = tuple(replacement.work_order_id if item == replacement.replacement_of else item
+                          for item in work.depends_on)
+        requirements = tuple({**row, 'work_order_id': replacement.work_order_id}
+            if row['work_order_id'] == replacement.replacement_of else row for row in work.material_dependencies)
+        updated = replace(work, depends_on=upstreams, material_dependencies=requirements, dependency_inputs=())
+        store.save_work_order(Stored(updated, stored.revision))
+        store.append_event(ids.mint('evt'), {'kind': 'work_dependency_rebound', 'task_id': work.task_id,
+            'work_order_id': identifier, 'previous_work_order_id': replacement.replacement_of,
+            'replacement_work_order_id': replacement.work_order_id, 'reason': proposal.replacement_reason})
+
+
+def _close_replaced_queue(store, ids, replacement, proposal):
+    if not proposal.replacement_of:
+        return
+    stored = store.load_work_order(proposal.replacement_of)
+    if stored is None:
+        return
+    is_unstarted = replaceable_unstarted(store, stored.record, proposal)
+    is_opt_wait = (not is_unstarted) and _replaceable_optional_controller_wait(store, stored.record)
+    if not is_unstarted and not is_opt_wait:
+        return
+    wait_prefix = (
+        '由显式原材料研究后继替代：'
+        if is_unstarted else '由显式降级/替代研究后继替代（原单等待仅涉及控制面可选工具配置）：'
+    )
+    store.save_work_order(Stored(replace(stored.record, status=statuses.CANCELLED,
+        waiting_for='', wait_reason=wait_prefix + replacement.work_order_id), stored.revision))
+    store.append_event(ids.mint('evt'), {'kind': 'work_dependency_replaced',
+        'task_id': replacement.task_id, 'work_order_id': stored.record.work_order_id,
+        'replacement_work_order_id': replacement.work_order_id,
+        'removed_dependencies': sorted(set(stored.record.depends_on) - set(proposal.depends_on)),
+        'reason': proposal.replacement_reason, 'simulation': True})
+    if is_opt_wait:
+        from plumb.kernel.external_input import pending_requests
+
+        pending = pending_requests(store, replacement.task_id).get(stored.record.work_order_id)
+        if pending is not None:
+            store.append_event(ids.mint('evt'), {
+                'kind': 'external_input_superseded',
+                'task_id': replacement.task_id,
+                'work_order_id': stored.record.work_order_id,
+                'request_id': pending['request_id'],
+                'replacement_work_order_id': replacement.work_order_id,
+                'reason': proposal.replacement_reason,
+                'simulation': True,
+            })
+
+
+def replacements(store, task_id):
+    return {row.record.replacement_of: row.record.work_order_id for row in store.list_work_orders(task_id)
+            if row.record.replacement_of}

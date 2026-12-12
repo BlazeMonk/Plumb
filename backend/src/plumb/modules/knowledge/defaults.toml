@@ -1,0 +1,45 @@
+# Global policy and gate thresholds for the knowledge module.
+# Single source of the key list: architecture/modules/knowledge_metadata_schema.md §5.3.
+# Config, not code: this file stays at the module root (2026-10-16 ruling) and is versioned with the repo.
+# ⛔ the policy registry.json is gone; ⛔ per-expert policy lives in each AGENTS.md `kb_policy` block.
+# experts/roster.json is display-only metadata and is kept in sync with AGENTS.md by tests.
+
+annex_default = "deny"   # default for kb_policy.annex_default; annex/ is not read unless a dossier allows it
+
+[size]
+head_warn_bytes = 2048
+head_hard_bytes = 3072      # knowledge doc head gate (everything before "## 正文")
+body_warn_bytes = 4096
+body_hard_bytes = 6144      # knowledge doc body gate (D8-C: was 8192, tightened)
+agents_warn_bytes = 6144    # role dossier AGENTS.md is not a knowledge doc: its own gates
+agents_hard_bytes = 8192
+annex_hard_bytes = 262144
+unit = "bytes"              # P0 counts bytes only; switching to tokens is a P1 action (unit-keyed already)
+bytes_per_token = 2.5       # the single conversion point (CJK markdown estimate; ⛔ tokenizer dependency)
+
+[budget]
+context_tokens = 120000
+kb_share_of_context = 0.125 # 2026-10-18 operator ruling: 0.12 broke consistency_assert
+                            # (left (3072+6144)×4÷2.5 = 14745.6 > right 120000×0.12 = 14400, +2.40%).
+                            # At 0.125 the right side is 15000 ⇒ assert holds with +1.7% headroom.
+greedy_burst_docs = 4
+consistency_assert = true   # publish-time mechanical check; unequal ⇒ refuse to publish
+
+[tree]
+max_depth = 3               # overview tree gate
+max_fanout = 20
+
+[tier_to_model]
+# The only place model names may live (⛔ never write a model name into a role dossier).
+# Left empty on purpose: filling them requires an operator decision. Consumers must fail closed
+# on an empty value rather than invent a model name.
+frontier = ""
+mid = ""
+cheap = ""
+
+[skeleton]
+class_dirs = ["methodology", "techniques", "pitfalls", "facts", "annex"]
+expert_dirs_source = "catalog:§3"          # the 67-dossier roster is owned by expert_module_catalog.md §3
+per_expert_required_files = ["AGENTS.md", "overview.md"]
+extra_dirs = ["benchmark"]                 # built empty by init(); ⛔ any document inside (P0, gate-checked)
+common_dirs = ["discipline", "contract"]   # 2026-10-19：基座无 annex（本层没有需要另存的原件）

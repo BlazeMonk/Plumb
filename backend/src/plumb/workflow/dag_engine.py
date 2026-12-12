@@ -1,0 +1,1302 @@
+"""Unified Dynamic DAG orchestration engine over PortBus, VulnLedger, and ConductorLoop.
+
+Replaces the rigid fixed-stage product_research coordinator, Regime A StageEngine, and hardcoded
+source recipes with one single execution architecture:
+  1. T=0 Deterministic Fast-Start Bootstrap (seeding PortBus + immediate Wave-0 extraction/deploy).
+  2. Typed Port Blackboard + Specialist ``review_*`` fan-in DAG waves driven by ConductorLoop.
+  3. Epoch Exhaustion Loop (advancing Epoch when unvisited surfaces or newly harvested credentials
+     remain on PortBus before concluding).
+  4. Terminal Task.status settlement (COMPLETED / BLOCKED) and unified deliverable publication.
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import hashlib
+import json
+
+from plumb.contracts.environment import environment_for
+from plumb.contracts.deployment_policy import lead_managed
+from plumb.contracts.host_tools import grant_for
+from plumb.contracts.io_registry import PortType
+from plumb.contracts.provider_error import is_quota_exhausted, quota_exhausted_failure, rate_limit_failure
+from plumb.kernel import statuses
+from plumb.kernel.clock import SystemClock
+from plumb.kernel.dialogue_admission import input_wait_reason
+from plumb.kernel.environment_dispatch import dispatch_ready
+from plumb.kernel.exit_review import settle_exit_reviews
+from plumb.kernel.execution import execution_block_reason
+from plumb.kernel.port_bus import (
+    CAP_CONTAINER_UP,
+    CAP_HTTP_REACHABLE,
+    PACKET_ACCEPTED,
+    _effective_runtime_capabilities,
+    list_packets,
+    publish_packet,
+)
+from plumb.kernel.port_publication import current_dag_epoch, has_port_bus
+from plumb.kernel.product_final_output import ProductFinalOutputError, publish_final_product_outputs
+from plumb.kernel.product_findings import ProductFindingsError, publish_product_findings, read_product_findings
+from plumb.kernel.records import WorkOrder
+from plumb.kernel.runtime_failures import retry_state
+from plumb.kernel.store import Stored
+from plumb.kernel.vuln_ledger import STATE_STATIC_CANDIDATE, VulnLedgerReducer
+from plumb.persistence.provider_cooldown import COLLECTION as COOLDOWN_COLLECTION, quota_circuit_status
+from plumb.persistence.published_reports import latest_source_report, publish_source_report
+
+FINAL_OUTPUT_EVENT = 'product_final_output'
+DAG_EPOCH_COLLECTION = 'dag_epochs'
+MAX_AUTO_VERIFY_CLONES_PER_DIGEST = 2
+DYNAMIC_PROBER_MAX_BATCH = 3
+
+LIMITS = [
+    'simulation: research concerns only the exact authorized imported versions and scopes.',
+    'Static candidates require falsification or runtime verification before being reported as confirmed.',
+    'Dynamic claims require original approved probe receipts and replay validation.',
+]
+
+
+def registration(store, task_id: str) -> dict | None:
+    """Return the product/DAG registration event for ``task_id``, or ``None``."""
+    events = store.list_events(task_id, kinds=('dag_task_registered', 'product_research_registered'))
+    return events[-1] if events else None
+
+
+def accepted_delivery(store, order) -> dict | None:
+    """Return the latest accepted delivery for a completed work order."""
+    if order.status != statuses.COMPLETED:
+        return None
+    accepted = [
+        row for row in store.list_deliveries_for_work_order(order.work_order_id)
+        if row.get('disposition') == 'accepted' and row.get('attempt', 0) == order.attempts
+    ]
+    if not accepted:
+        accepted = [
+            row for row in store.list_deliveries_for_work_order(order.work_order_id)
+            if row.get('disposition') == 'accepted'
+        ]
+    return max(accepted, key=lambda row: row.get('attempt', 0)) if accepted else None
+
+
+def _has_ready_runtime_env(store, task_id: str) -> bool:
+    """Return True when PortBus holds an accepted RuntimeEnvState packet with live readiness."""
+    env_pkts = list_packets(
+        store, task_id, port_type=PortType.RUNTIME_ENV_STATE, allow_provisional=False,
+    )
+    if not env_pkts:
+        return False
+    all_active = list_packets(store, task_id, allow_provisional=False)
+    caps = _effective_runtime_capabilities(all_active)
+    if {CAP_HTTP_REACHABLE, CAP_CONTAINER_UP, 'env_ready'} & caps:
+        return True
+    return any(bool(pkt.capabilities) for pkt in env_pkts)
+
+
+def _has_prober_runtime_env(store, task_id: str) -> bool:
+    """Return True when RuntimeEnvState is ready or any non-stale RuntimeEnvState has http_reachable."""
+    if _has_ready_runtime_env(store, task_id):
+        return True
+    non_stale = list_packets(store, task_id, allow_provisional=True)
+    has_env_pkt = any(p.port_type == PortType.RUNTIME_ENV_STATE.value for p in non_stale)
+    return has_env_pkt and CAP_HTTP_REACHABLE in _effective_runtime_capabilities(non_stale)
+
+
+def register_dag_research(
+    *,
+    store,
+    evidence=None,
+    ids,
+    task_id: str,
+    manifest: dict | None = None,
+    regime: str = 'DAG',
+    max_cycles: int = 1,
+    has_deployment: bool = False,
+    bootstrap: bool = True,
+    streaming_dynamic_verification: bool | None = None,
+) -> dict:
+    """Register a Dynamic DAG research task, seed PortBus, and materialize Wave-0 bootstrap work."""
+    if type(max_cycles) is not int or max_cycles < 1 or regime not in ('A', 'B', 'C', 'DAG'):
+        raise ValueError('Research supports regime A/B/C/DAG and requires a positive integer max_cycles.')
+    if registration(store, task_id) is not None:
+        raise ValueError('This task already has registered research.')
+
+    manifest_body = manifest or {'artifacts': [], 'inputs': [], 'simulation': True}
+    pkg_artifacts = _prepare_package_blobs(evidence, task_id, manifest_body.get('artifacts', ()))
+
+    task = store.load_task(task_id).record
+    if not pkg_artifacts and task.read_roots and evidence is not None:
+        roots_ref = ids.mint('pkg')
+        roots_bytes = json.dumps({'read_roots': list(task.read_roots)}, ensure_ascii=False, indent=2).encode('utf-8')
+        evidence.put(task_id, roots_ref, roots_bytes, kind='read_roots_manifest')
+        pkg_artifacts = [{
+            'relative_path': 'read_roots.json',
+            'artifact_ref': roots_ref,
+            'sha256': hashlib.sha256(roots_bytes).hexdigest(),
+        }]
+
+    reg_payload = {
+        'task_id': task_id,
+        'manifest': manifest_body,
+        'regime': 'DAG',
+        'requested_regime': regime,
+        'max_cycles': max_cycles,
+        'has_deployment': bool(has_deployment),
+        'bootstrap': bool(bootstrap),
+        'simulation': True,
+        **(
+            {'streaming_dynamic_verification': bool(streaming_dynamic_verification)}
+            if streaming_dynamic_verification is not None
+            else {}
+        ),
+    }
+    store.append_event(ids.mint('evt'), {'kind': 'product_research_registered', **reg_payload})
+    store.append_event(ids.mint('evt'), {'kind': 'dag_task_registered', **reg_payload})
+
+    existing_epoch = store._repo.load(DAG_EPOCH_COLLECTION, task_id)
+    if existing_epoch is None:
+        store._repo.save(DAG_EPOCH_COLLECTION, task_id, {
+            'task_id': task_id,
+            'epoch': 1,
+            'max_epochs': max_cycles,
+            'history': [],
+        }, 0)
+
+    if pkg_artifacts:
+        publish_packet(
+            store,
+            task_id=task_id,
+            port_type=PortType.PRODUCT_PACKAGE_SET,
+            producer_expert_id='host_import',
+            work_order_id='host-import',
+            artifacts=pkg_artifacts,
+            capabilities=['packages_staged'],
+            summary_meta={
+                'file_count': len(pkg_artifacts),
+                'artifact_count': len(manifest_body.get('artifacts', ())),
+            },
+            slot_name='product_packages',
+            status=PACKET_ACCEPTED,
+            epoch=1,
+        )
+
+    bootstrapped: list[str] = []
+    if bootstrap and not store.list_work_orders(task_id):
+        env_state = environment_for(store, task_id)
+        has_container_contract = any(
+            ev.get('kind') == 'application_authorized' for ev in store.list_events(task_id)
+        )
+        runtime_ready = _has_ready_runtime_env(store, task_id) or bool(
+            env_state is not None and env_state.get('status') == 'ready'
+        )
+        needs_deploy_first = (
+            has_deployment
+            and not has_container_contract
+            and not runtime_ready
+            and (env_state is None or lead_managed(env_state))
+        )
+
+        if needs_deploy_first:
+            # Strict Deploy-First Gate: ONLY materialize deployment_engineer at T=0;
+            # extractor is held until RuntimeEnvState is verified alive!
+            deploy_id = ids.mint('wo')
+            deploy_work = WorkOrder(
+                work_order_id=deploy_id,
+                task_id=task_id,
+                goal='Deploy target service and verify runtime readiness into RuntimeEnvState.',
+                acceptance=('Deliver truthful deployment_result.json and readiness verification.',),
+                expert_id='deployment_engineer',
+                status=statuses.PENDING,
+                targets=task.read_roots,
+                operation='research',
+                priority=0,
+                research_stage='lab:environment:deployment',
+            )
+            store.create_work_order(deploy_work)
+            store.append_decision(ids.mint('dec'), {
+                'by': 'kernel',
+                'task_id': task_id,
+                'disposition': 'accepted',
+                'work_order_id': deploy_id,
+                'profile_id': 'deployment_engineer',
+                'goal': deploy_work.goal,
+                'reason': 'T=0 strict deploy-first bootstrap: verify live target before static extraction.',
+            })
+            bootstrapped.append(deploy_id)
+        elif pkg_artifacts or task.read_roots:
+            extractor_id = ids.mint('wo')
+            extractor_work = WorkOrder(
+                work_order_id=extractor_id,
+                task_id=task_id,
+                goal=(
+                    'Materialize read-only target backend code, configs, and dependencies '
+                    'from imported packages or source trees into ExtractedTree.'
+                ),
+                acceptance=(
+                    'Materialize a read-only extracted_tree directory and deliver valid '
+                    'extraction_location.json backed by host observation evidence.',
+                ),
+                expert_id='extractor',
+                status=statuses.PENDING,
+                targets=task.read_roots,
+                operation='research',
+                priority=0,
+                inputs=tuple(manifest_body.get('inputs', ())),
+                research_stage='dag:1:bootstrap',
+            )
+            store.create_work_order(extractor_work)
+            store.append_decision(ids.mint('dec'), {
+                'by': 'kernel',
+                'task_id': task_id,
+                'disposition': 'accepted',
+                'work_order_id': extractor_id,
+                'profile_id': 'extractor',
+                'goal': extractor_work.goal,
+                'reason': 'T=0 fast-start bootstrap: deterministic package extraction.',
+            })
+            bootstrapped.append(extractor_id)
+
+    return {**reg_payload, 'bootstrapped_work_orders': bootstrapped}
+
+
+def ensure_task_port_bus(store, evidence, ids, task_id: str, *, max_epochs: int = 1) -> None:
+    """Initialize ``dag_epochs``, mark PortBus active, and seed ``read_roots`` package packet."""
+    import hashlib
+    import json
+
+    if store is None or not hasattr(store, '_repo'):
+        return
+    try:
+        bounded_epochs = max(1, int(max_epochs or 1))
+    except (TypeError, ValueError):
+        bounded_epochs = 1
+    with store.transaction() as tx:
+        if tx._repo.load(DAG_EPOCH_COLLECTION, task_id) is None:
+            tx._repo.save(DAG_EPOCH_COLLECTION, task_id, {
+                'task_id': task_id,
+                'epoch': 1,
+                'max_epochs': bounded_epochs,
+                'history': [],
+            }, 0)
+        already = tx.list_events(task_id, kinds=('dag_port_bus_initialized',))
+        if not already:
+            evt_id = ids.mint('evt') if ids is not None and hasattr(ids, 'mint') else f'dag-bus-{task_id}'
+            tx.append_event(evt_id, {
+                'kind': 'dag_port_bus_initialized',
+                'task_id': task_id,
+                'auto_extract_after_deploy': True,
+                'simulation': True,
+            })
+    task_stored = store.load_task(task_id)
+    if task_stored is None or list_packets(store, task_id, include_inactive=True):
+        return
+    read_roots = tuple(task_stored.record.read_roots or ())
+    remote_target = (grant_for(store, task_id) or {}).get('remote_target')
+    if (read_roots or remote_target) and evidence is not None:
+        roots_ref = ids.mint('pkg') if ids is not None and hasattr(ids, 'mint') else f'pkg-{task_id}-roots'
+        roots_payload: dict = {'read_roots': list(read_roots)}
+        if isinstance(remote_target, dict) and remote_target:
+            roots_payload['remote_target'] = dict(remote_target)
+        roots_bytes = json.dumps(roots_payload, ensure_ascii=False, indent=2).encode('utf-8')
+        evidence.put(task_id, roots_ref, roots_bytes, kind='read_roots_manifest')
+        publish_packet(
+            store,
+            task_id=task_id,
+            port_type=PortType.PRODUCT_PACKAGE_SET,
+            producer_expert_id='host_import',
+            work_order_id='host-import',
+            artifacts=[{
+                'relative_path': 'read_roots.json',
+                'artifact_ref': roots_ref,
+                'sha256': hashlib.sha256(roots_bytes).hexdigest(),
+                'bytes': len(roots_bytes),
+            }],
+            capabilities=['packages_staged'],
+            summary_meta={'file_count': 1, 'artifact_count': 0},
+            slot_name='product_packages',
+            status=PACKET_ACCEPTED,
+            epoch=1,
+        )
+
+
+def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str | None:
+    """Auto-materialize ``extractor`` once strict T=0 deployment publishes a ready ``RuntimeEnvState``."""
+    if store is None or ids is None or not hasattr(store, '_repo'):
+        return None
+    reg = registration(store, task_id)
+    if reg is not None and reg.get('bootstrap') is False:
+        return None
+    bus_init_events = store.list_events(task_id, kinds=('dag_port_bus_initialized',))
+    if reg is None and not any(ev.get('auto_extract_after_deploy', True) for ev in bus_init_events):
+        return None
+    task_stored = store.load_task(task_id)
+    if task_stored is None or task_stored.record.status != statuses.RUNNING:
+        return None
+    if execution_block_reason(store, task_id):
+        return None
+    if not _has_ready_runtime_env(store, task_id):
+        return None
+
+    manifest_body = reg.get('manifest') if isinstance(reg, dict) and isinstance(reg.get('manifest'), dict) else {}
+    remote_grant = grant_for(store, task_id) or {}
+    has_material = (
+        bool(list_packets(store, task_id, port_type=PortType.PRODUCT_PACKAGE_SET))
+        or bool(task_stored.record.read_roots)
+        or bool(manifest_body.get('inputs'))
+        or bool(remote_grant.get('remote_target'))
+    )
+    if not has_material:
+        return None
+
+    with store.transaction() as tx:
+        fresh_task = tx.load_task(task_id)
+        if fresh_task is None or fresh_task.record.status != statuses.RUNNING:
+            return None
+        if execution_block_reason(tx, task_id) or not _has_ready_runtime_env(tx, task_id):
+            return None
+        orders = [row.record for row in tx.list_work_orders(task_id)]
+        if any(w.expert_id == 'extractor' and not w.exit_review_for for w in orders):
+            return None
+        epoch = current_dag_epoch(tx, task_id)
+        extractor_id = ids.mint('wo')
+        extractor_work = WorkOrder(
+            work_order_id=extractor_id,
+            task_id=task_id,
+            goal=(
+                'Materialize read-only target backend code, configs, and dependencies '
+                'from the ready runtime environment or product packages into ExtractedTree.'
+            ),
+            acceptance=(
+                'Materialize a read-only extracted_tree directory and deliver valid '
+                'extraction_location.json backed by host observation evidence.',
+            ),
+            expert_id='extractor',
+            status=statuses.PENDING,
+            targets=fresh_task.record.read_roots,
+            operation='research',
+            priority=0,
+            inputs=tuple(manifest_body.get('inputs', ())),
+            research_stage=f'dag:{epoch}:auto_extract',
+        )
+        tx.create_work_order(extractor_work)
+        tx.append_decision(ids.mint('dec'), {
+            'by': 'kernel',
+            'task_id': task_id,
+            'disposition': 'accepted',
+            'work_order_id': extractor_id,
+            'profile_id': 'extractor',
+            'goal': extractor_work.goal,
+            'reason': 'Deploy-first gate satisfied: auto-dispatching extractor after RuntimeEnvState readiness.',
+        })
+        return extractor_id
+
+
+def is_streaming_dynamic_verification_enabled(store, task_id: str) -> bool:
+    """Return True when event-driven streaming ``dynamic_prober`` auto-dispatch is active."""
+    if store is None:
+        return False
+    for ev in reversed(store.list_events(task_id)):
+        if isinstance(ev.get('streaming_dynamic_verification'), bool):
+            return ev['streaming_dynamic_verification']
+        manifest = ev.get('manifest')
+        if isinstance(manifest, dict) and isinstance(manifest.get('streaming_dynamic_verification'), bool):
+            return manifest['streaming_dynamic_verification']
+
+    reg = registration(store, task_id)
+    if isinstance(reg, dict) and reg.get('has_deployment') is True:
+        return True
+
+    task_stored = store.load_task(task_id)
+    if task_stored is not None and task_stored.record.mode != 'simulation_only':
+        return True
+
+    grant = grant_for(store, task_id)
+    if isinstance(grant, dict) and bool(grant.get('node') or grant.get('remote_target')):
+        return True
+    return False
+
+
+def _sync_unsynced_bundle_candidates(store, task_id: str, product_id: str) -> None:
+    """Fallback: seed ``STATIC_CANDIDATE`` entries from active ``StaticCandidateBundle`` packet metadata."""
+    from pathlib import PurePosixPath
+
+    cand_packets = list_packets(
+        store, task_id, port_type=PortType.STATIC_CANDIDATE_BUNDLE, allow_provisional=False,
+    )
+    for pkt in cand_packets:
+        producer = pkt.producer_expert_id
+        summary_meta = pkt.summary_meta or {}
+        meta_pids = list(summary_meta.get('point_ids') or ())
+        if 'point_ids' not in summary_meta:
+            for art in pkt.artifacts:
+                parts = PurePosixPath(str(art.get('relative_path', '')).lstrip('/')).parts
+                if len(parts) == 3 and parts[0] == 'points' and parts[2] == 'point.json':
+                    if parts[1] not in meta_pids:
+                        meta_pids.append(parts[1])
+        missing_pids = [
+            str(pid).strip()
+            for pid in meta_pids
+            if str(pid).strip()
+            and VulnLedgerReducer.get_entry(store, task_id, producer, str(pid).strip()) is None
+        ]
+        if missing_pids:
+            VulnLedgerReducer.record_static_candidates(
+                store,
+                task_id=task_id,
+                product_id=product_id,
+                source_expert_id=producer,
+                point_ids=missing_pids,
+                delivery_id=pkt.delivery_id,
+            )
+
+
+def _active_quota_circuit(store, task_id: str, now: float) -> dict | None:
+    """Return active provider quota circuit-breaker info for ``task_id``, or ``None``."""
+    if store is None or not hasattr(store, '_repo'):
+        return None
+    demand = store._repo.load('scheduling_demands', task_id)
+    if demand is not None and isinstance(demand[0], dict) and demand[0].get('provider_id'):
+        return quota_circuit_status(store, str(demand[0]['provider_id']), now)
+    for pid, _body, _rev in store._repo.list_collection(COOLDOWN_COLLECTION):
+        if circuit := quota_circuit_status(store, pid, now):
+            return circuit
+    return None
+
+
+def _auto_verify_batch_digest(work) -> str:
+    if not str(getattr(work, 'research_stage', '') or '').endswith(':auto_verify'):
+        return ''
+    bindings = getattr(work, 'port_bindings', None) or {}
+    if not isinstance(bindings, dict):
+        return ''
+    if explicit := str(bindings.get('batch_keys_digest') or '').strip():
+        return explicit
+    raw_keys = bindings.get('unverified_vuln_keys')
+    if isinstance(raw_keys, (list, tuple)) and raw_keys:
+        keys = sorted(dict.fromkeys(str(k).strip() for k in raw_keys if str(k).strip()))
+        if keys:
+            return hashlib.sha256(','.join(keys).encode('utf-8')).hexdigest()[:12]
+    indep = str(bindings.get('independent_reason') or '')
+    if indep.startswith('auto_delta_batch:'):
+        return indep.split(':', 1)[1].strip()
+    return ''
+
+
+def _is_non_cloneable_auto_verify_block(store, task_id: str, work) -> bool:
+    """True when a BLOCKED ``:auto_verify`` WO failed due to backpressure/busy/unconfirmed cleanup."""
+    if work.status != statuses.BLOCKED:
+        return False
+    state = retry_state(store, task_id, work) or {}
+    if not state and hasattr(store, '_repo'):
+        rows = [
+            body for _sid, body, _rev in store._repo.list_collection('runtime_failures', task_id=task_id)
+            if isinstance(body, dict) and body.get('work_order_id') == work.work_order_id
+        ]
+        if rows:
+            state = max(rows, key=lambda r: (r.get('created_at', 0), str(r.get('session_id', ''))))
+    wait_reason = str(getattr(work, 'wait_reason', '') or '')
+    if state.get('cleanup_confirmed') is False and not state.get('recovery_cleanup_confirmed'):
+        return True
+    if quota_exhausted_failure(state) or is_quota_exhausted(wait_reason, state):
+        return True
+    if rate_limit_failure(state) or state.get('error_kind') == 'provider_rate_limit':
+        return True
+    combined_reason = (wait_reason + ' ' + str(state.get('reason') or '')).lower()
+    if (state.get('error_kind') == 'repository_busy'
+            or 'repository is busy' in combined_reason
+            or 'database is locked' in combined_reason):
+        return True
+    return False
+
+
+def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float | None = None) -> str | None:
+    """Auto-dispatch a high-priority delta ``dynamic_prober`` micro-batch with zero Lead latency."""
+    if store is None or ids is None:
+        return None
+    task_stored = store.load_task(task_id)
+    if task_stored is None or task_stored.record.status != statuses.RUNNING:
+        return None
+    if execution_block_reason(store, task_id):
+        return None
+    if not is_streaming_dynamic_verification_enabled(store, task_id):
+        return None
+    check_now = SystemClock().now() if now is None else float(now)
+    if _active_quota_circuit(store, task_id, check_now) is not None:
+        return None
+
+    VulnLedgerReducer.rollback_orphaned_verifying(store, task_id)
+
+    if not _has_prober_runtime_env(store, task_id):
+        return None
+
+    _sync_unsynced_bundle_candidates(store, task_id, task_stored.record.product_id)
+    unverified = VulnLedgerReducer.list_entries(store, task_id, states=(STATE_STATIC_CANDIDATE,))
+    if not unverified:
+        return None
+
+    with store.transaction() as tx:
+        fresh_task = tx.load_task(task_id)
+        if fresh_task is None or fresh_task.record.status != statuses.RUNNING:
+            return None
+        if execution_block_reason(tx, task_id):
+            return None
+        if _active_quota_circuit(tx, task_id, check_now) is not None:
+            return None
+        VulnLedgerReducer.rollback_orphaned_verifying(tx, task_id)
+        orders = [row.record for row in tx.list_work_orders(task_id)]
+        if any(
+            w.expert_id == 'dynamic_prober'
+            and not w.exit_review_for
+            and (
+                w.status == statuses.RUNNING
+                or (
+                    w.status == statuses.PENDING
+                    and str(w.research_stage or '').endswith(':auto_verify')
+                )
+            )
+            for w in orders
+        ):
+            return None
+
+        if not _has_prober_runtime_env(tx, task_id):
+            return None
+
+        tx_packets = list_packets(tx, task_id, allow_provisional=False)
+        unverified_tx = VulnLedgerReducer.list_entries(tx, task_id, states=(STATE_STATIC_CANDIDATE,))
+        if not unverified_tx:
+            return None
+
+        auto_verify_orders = [
+            w for w in orders
+            if w.expert_id == 'dynamic_prober'
+            and not w.exit_review_for
+            and str(w.research_stage or '').endswith(':auto_verify')
+        ]
+        if any(_is_non_cloneable_auto_verify_block(tx, task_id, w) for w in auto_verify_orders):
+            return None
+
+        orders_by_digest: dict[str, list[WorkOrder]] = {}
+        for w in auto_verify_orders:
+            digest = _auto_verify_batch_digest(w)
+            if digest:
+                orders_by_digest.setdefault(digest, []).append(w)
+
+        exhausted_keys: set[str] = set()
+        for digest, group in orders_by_digest.items():
+            if len(group) >= MAX_AUTO_VERIFY_CLONES_PER_DIGEST:
+                for w in group:
+                    raw_keys = (getattr(w, 'port_bindings', None) or {}).get('unverified_vuln_keys')
+                    if isinstance(raw_keys, (list, tuple)):
+                        exhausted_keys.update(
+                            str(k).strip() for k in raw_keys if str(k).strip()
+                        )
+
+        all_sorted_keys = sorted(dict.fromkeys(e.vuln_key for e in unverified_tx))
+        remaining_keys = [k for k in all_sorted_keys if k not in exhausted_keys]
+        sorted_keys: list[str] = []
+        batch_keys_digest = ''
+        while remaining_keys:
+            candidate_slice = remaining_keys[:DYNAMIC_PROBER_MAX_BATCH]
+            candidate_digest = hashlib.sha256(','.join(candidate_slice).encode('utf-8')).hexdigest()[:12]
+            if len(orders_by_digest.get(candidate_digest, ())) >= MAX_AUTO_VERIFY_CLONES_PER_DIGEST:
+                remaining_keys = remaining_keys[len(candidate_slice):]
+                continue
+            sorted_keys = candidate_slice
+            batch_keys_digest = candidate_digest
+            break
+        if not sorted_keys:
+            return None
+
+        epoch = current_dag_epoch(tx, task_id)
+
+        cand_packets = [p for p in tx_packets if p.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value]
+        selected_set = set(sorted_keys)
+        wanted_sources = {e.source_expert_id for e in unverified_tx if e.vuln_key in selected_set}
+        matched_pkt_ids = [p.packet_id for p in cand_packets if p.producer_expert_id in wanted_sources]
+        packet_selectors: list[str] | str = (
+            matched_pkt_ids
+            or [p.packet_id for p in cand_packets]
+            or 'all'
+        )
+
+        indep_reason = f'auto_delta_batch:{batch_keys_digest}'
+        wo_id = ids.mint('wo')
+        prober_work = WorkOrder(
+            work_order_id=wo_id,
+            task_id=task_id,
+            goal=(
+                f'Dynamically verify incremental static candidate micro-batch '
+                f'({len(sorted_keys)} point(s), {indep_reason}) against live runtime.'
+            ),
+            acceptance=(
+                'Deliver truthful dynamic_verification_result.json for the assigned candidate micro-batch.',
+            ),
+            expert_id='dynamic_prober',
+            status=statuses.PENDING,
+            targets=fresh_task.record.read_roots,
+            operation='research',
+            priority=1,
+            research_stage=f'dag:{epoch}:auto_verify',
+            port_bindings={
+                'unverified_vuln_keys': list(sorted_keys),
+                'batch_keys_digest': batch_keys_digest,
+                'static_candidates': packet_selectors,
+                'independent_reason': indep_reason,
+            },
+        )
+        tx.create_work_order(prober_work)
+        VulnLedgerReducer.mark_verifying(tx, task_id, sorted_keys, work_order_id=wo_id)
+        tx.append_decision(ids.mint('dec'), {
+            'by': 'kernel',
+            'task_id': task_id,
+            'disposition': 'accepted',
+            'work_order_id': wo_id,
+            'profile_id': 'dynamic_prober',
+            'goal': prober_work.goal,
+            'independent_reason': indep_reason,
+            'batch_keys_digest': batch_keys_digest,
+            'unverified_vuln_keys': list(sorted_keys),
+            'reason': 'Streaming auto-dispatch: delta dynamic verification micro-batch',
+        })
+        return wo_id
+
+
+def _prepare_package_blobs(evidence, task_id: str, artifacts) -> list[dict]:
+    """Decode imported artifact snapshots into raw file blobs in EvidenceStore for PortMounter."""
+    if evidence is None or not artifacts:
+        return []
+    prepared: list[dict] = []
+    for item in artifacts:
+        if not isinstance(item, dict):
+            continue
+        ev_id = item.get('evidence_id') or item.get('artifact_id')
+        rel_path = str(item.get('relative_path') or '').strip().lstrip('/')
+        if not ev_id or not rel_path or not evidence.exists(task_id, ev_id):
+            continue
+        raw_bytes = evidence.read_bytes(task_id, ev_id)
+        try:
+            doc = json.loads(raw_bytes.decode('utf-8'))
+            if isinstance(doc, dict) and 'content' in doc and 'encoding' in doc:
+                if doc['encoding'] == 'base64':
+                    file_bytes = base64.b64decode(doc['content'])
+                else:
+                    file_bytes = str(doc['content']).encode('utf-8')
+            else:
+                file_bytes = raw_bytes
+        except Exception:
+            file_bytes = raw_bytes
+        blob_ref = f'pkg-{ev_id}'
+        if not evidence.exists(task_id, blob_ref):
+            evidence.put(task_id, blob_ref, file_bytes, kind='package_file')
+        prepared.append({
+            'relative_path': rel_path,
+            'artifact_ref': blob_ref,
+            'sha256': hashlib.sha256(file_bytes).hexdigest(),
+        })
+    return prepared
+
+
+def seed_container_runtime_env(store, evidence, ids, task_id: str, deploy_result: dict) -> dict | None:
+    """Publish a RuntimeEnvState packet on PortBus when host container deployment succeeds."""
+    if evidence is None or deploy_result.get('status') != 'ready':
+        return None
+    existing = [
+        p for p in list_packets(store, task_id, port_type=PortType.RUNTIME_ENV_STATE)
+        if p.producer_expert_id == 'host_deployment'
+    ]
+    if existing:
+        return existing[-1].as_dict()
+    services = deploy_result.get('services') or []
+    address = 'http://127.0.0.1'
+    if services and isinstance(services[0], dict):
+        address = str(services[0].get('endpoint') or services[0].get('address') or address)
+    doc = {
+        'installation_completed': True,
+        'server_address': address,
+        'login_verified': False,
+        'username': '',
+        'password': '',
+        'pages_after_login_accessible': False,
+        'status': 'ready',
+        'capabilities': ['env_ready', 'http_reachable'],
+    }
+    raw = (json.dumps(doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    blob_ref = ids.mint('envblob')
+    evidence.put(task_id, blob_ref, raw, kind='deployment_result')
+    with store.transaction() as tx:
+        return publish_packet(
+            tx,
+            task_id=task_id,
+            port_type=PortType.RUNTIME_ENV_STATE,
+            producer_expert_id='host_deployment',
+            work_order_id='host-deployment',
+            artifacts=[{
+                'relative_path': 'deployment_result.json',
+                'artifact_ref': blob_ref,
+                'sha256': hashlib.sha256(raw).hexdigest(),
+            }],
+            capabilities=['env_ready', 'http_reachable'],
+            summary_meta={'server_address': address, 'login_verified': False},
+            slot_name='runtime_env',
+            status=PACKET_ACCEPTED,
+            epoch=current_dag_epoch(tx, task_id),
+        )
+
+
+def should_advance_epoch(store, task_id: str) -> str | None:
+    """Return a non-empty reason to advance DAG Epoch if unvisited surfaces or new creds remain."""
+    loaded = store._repo.load(DAG_EPOCH_COLLECTION, task_id)
+    if loaded is None:
+        return None
+    state, _rev = loaded
+    epoch = int(state.get('epoch', 1))
+    max_epochs = int(state.get('max_epochs', 1))
+    if epoch >= max_epochs:
+        return None
+
+    packets = list_packets(store, task_id)
+    if not packets:
+        return None
+
+    def _seq(pkt_id: str) -> int:
+        try:
+            return int(pkt_id.rsplit('-', 1)[1])
+        except (IndexError, ValueError):
+            return 0
+
+    cred_pkts = [
+        p for p in packets
+        if p.port_type in (PortType.CREDENTIAL_INVENTORY.value, PortType.HARVESTED_IDENTITY_SET.value)
+        and int(p.epoch) == epoch
+        and ('auth_ready' in p.capabilities
+             or int(p.summary_meta.get('credential_count', 0)) > 0
+             or int(p.summary_meta.get('harvested_count', 0)) > 0)
+    ]
+    if cred_pkts:
+        latest_cred_seq = max(_seq(p.packet_id) for p in cred_pkts)
+        followup_pkts = [
+            p for p in packets
+            if p.port_type in (
+                PortType.STATIC_CANDIDATE_BUNDLE.value,
+                PortType.DYNAMIC_VERIFICATION_SET.value,
+                PortType.VERIFIED_BYPASS_SET.value,
+                PortType.ATTACK_CHAIN_SET.value,
+            )
+            and _seq(p.packet_id) > latest_cred_seq
+        ]
+        if not followup_pkts:
+            return 'Newly harvested credentials/identities are available on PortBus without a follow-up audit wave.'
+
+    route_pkts = [p for p in packets if p.port_type == PortType.ROUTE_REGISTRY.value]
+    total_routes = max(
+        (int(p.summary_meta.get('interface_count', 0)) for p in route_pkts),
+        default=0,
+    )
+    candidate_pkts = [p for p in packets if p.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value]
+    if total_routes > 0 and not candidate_pkts:
+        return f'RouteRegistry exposed {total_routes} interfaces with zero vuln_* audit waves executed yet.'
+
+    return None
+
+
+def advance_dag_epoch(store, ids, task_id: str, reason: str) -> int:
+    """Increment DAG Epoch and append a planning wake note for ConductorLoop."""
+    with store.transaction() as tx:
+        loaded = tx._repo.load(DAG_EPOCH_COLLECTION, task_id)
+        if loaded is None:
+            next_epoch = 2
+            tx._repo.save(DAG_EPOCH_COLLECTION, task_id, {
+                'task_id': task_id,
+                'epoch': next_epoch,
+                'max_epochs': next_epoch,
+                'history': [{'epoch': next_epoch, 'reason': reason}],
+            }, 0)
+        else:
+            state, rev = loaded
+            next_epoch = int(state.get('epoch', 1)) + 1
+            history = [*list(state.get('history', ())), {'epoch': next_epoch, 'reason': reason}]
+            tx._repo.save(DAG_EPOCH_COLLECTION, task_id, {
+                **state,
+                'epoch': next_epoch,
+                'history': history,
+            }, rev)
+        tx.append_event(ids.mint('evt'), {
+            'kind': 'dag_epoch_advanced',
+            'task_id': task_id,
+            'epoch': next_epoch,
+            'reason': reason,
+            'simulation': True,
+        })
+        note_id = ids.mint('op')
+        tx.append_decision(note_id, {
+            'by': 'operator',
+            'task_id': task_id,
+            'disposition': 'note',
+            'origin': 'dag_epoch_controller',
+            'note': f'[DAG Epoch {next_epoch}] {reason} Dispatch follow-up specialists or recommend stop if exhausted.',
+        })
+        return next_epoch
+
+
+def settle_terminal_task_status(store, ids, task_id: str, *, clean: bool = True) -> str:
+    """Transition Task.status to COMPLETED or BLOCKED once execution reaches a terminal state."""
+    from plumb.workflow.conductor.convergence import is_converged
+
+    with store.transaction() as tx:
+        task = tx.load_task(task_id)
+        if task is None:
+            return ''
+        current = task.record.status
+        if not clean and current not in statuses.TERMINAL:
+            if current != statuses.CANCELLING:
+                tx.save_task(Stored(task.record.with_status(statuses.CANCELLING), task.revision))
+            return statuses.CANCELLING
+        if current != statuses.RUNNING:
+            return current
+        final_event = next(
+            (ev for ev in reversed(tx.list_events(task_id, kinds=(FINAL_OUTPUT_EVENT,)))),
+            None,
+        )
+        if final_event is not None and final_event.get('status') == 'failed':
+            tx.save_task(Stored(task.record.with_status(statuses.BLOCKED), task.revision))
+            return statuses.BLOCKED
+        if is_converged(tx, task_id):
+            orders_now = [row.record for row in tx.list_work_orders(task_id)]
+            opt_waiting_ids = [
+                w.work_order_id for w in orders_now if w.status == statuses.WAITING
+            ]
+            tx.save_task(Stored(task.record.with_status(statuses.COMPLETED), task.revision))
+            tx.append_event(ids.mint('evt'), {
+                'kind': 'task_completed',
+                'task_id': task_id,
+                'degraded_closure': bool(opt_waiting_ids),
+                **({'optional_waiting_work_order_ids': opt_waiting_ids} if opt_waiting_ids else {}),
+                'simulation': True,
+            })
+            return statuses.COMPLETED
+        if input_wait_reason(tx, task_id):
+            return current
+        if any(row.record.task_id == task_id for row in tx.list_inflight_sessions()):
+            return current
+        orders = [row.record for row in tx.list_work_orders(task_id)]
+        if any(w.status in (statuses.PENDING, statuses.RUNNING) for w in orders):
+            return current
+        replaced = {w.replacement_of for w in orders if w.replacement_of}
+        unreplaced_blocked = any(
+            w.status == statuses.BLOCKED and w.work_order_id not in replaced
+            for w in orders
+        )
+        # Never leave a RUNNING task with zero PENDING/RUNNING/inflight work and un-converged WAITING WOs
+        # (would create a scheduler re-enqueue zombie loop).
+        deadlocked_waiting = any(w.status == statuses.WAITING for w in orders)
+        if unreplaced_blocked or deadlocked_waiting:
+            tx.save_task(Stored(task.record.with_status(statuses.BLOCKED), task.revision))
+            return statuses.BLOCKED
+        return current
+
+
+def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: str, deployment=None) -> bool:
+    """Drive Wave-0 fast-start bootstrap + ConductorLoop Dynamic DAG + Epoch loop to convergence."""
+    from plumb.workflow.conductor.convergence import is_converged, is_loop_halted
+    from plumb.workflow.conductor.plan_results import latest_plan
+    from plumb.workflow.environment import ensure_preparation
+
+    ensure_preparation(store, ids, task_id)
+    settle_exit_reviews(
+        store, ids, task_id, max_attempts=kernel._max_attempts, evidence=evidence,
+    )
+    if deployment is not None and deployment.contract(task_id) is not None:
+        dep_res = deployment(task_id, 'deploy')
+        if dep_res.get('status') == 'ready':
+            seed_container_runtime_env(store, evidence, ids, task_id, dep_res)
+            maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id)
+
+    try:
+        # Wave 0: Dispatch T=0 deterministic bootstrap orders immediately before invoking Lead!
+        while (not execution_block_reason(store, task_id)
+               and not is_loop_halted(store, task_id)
+               and latest_plan(store, task_id) is None):
+            if input_wait_reason(store, task_id):
+                break
+            maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id)
+            maybe_auto_dispatch_dynamic_prober(store, ids, task_id, now=kernel._clock.now())
+            pending_ready = any(
+                dispatch_ready(store, row.record)
+                and not kernel.session_admission_reason(store, task_id, work=row.record)
+                for row in store.list_pending_work_orders(task_id)
+            )
+            if not pending_ready and not kernel.has_active(task_id) and not kernel.has_pending_completions(task_id):
+                break
+            outcome = kernel.run_round(task_id)
+            if hasattr(conductor, '_check_and_pause_on_quota_exhaustion') and conductor._check_and_pause_on_quota_exhaustion(task_id):
+                break
+            maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id)
+            maybe_auto_dispatch_dynamic_prober(store, ids, task_id, now=kernel._clock.now())
+            if not outcome.dispatched and not outcome.completed:
+                if kernel.has_active(task_id):
+                    kernel.wait_for_activity(task_id)
+                else:
+                    break
+
+        # Wave 1..N + Epoch Exhaustion Loop
+        while not execution_block_reason(store, task_id) and not is_loop_halted(store, task_id):
+            conductor._drive_convergence(task_id)
+            if execution_block_reason(store, task_id) or input_wait_reason(store, task_id):
+                break
+            if is_converged(store, task_id):
+                reason = should_advance_epoch(store, task_id)
+                if reason:
+                    advance_dag_epoch(store, ids, task_id, reason)
+                    continue
+            break
+    except BaseException as error:
+        kernel.interrupt_task(
+            task_id,
+            source='coordinator_interrupted',
+            error_type=type(error).__name__,
+            reason=str(error),
+        )
+        raise
+    finally:
+        kernel.drain_active(task_id)
+
+    publish_dag_final_outputs(store=store, evidence=evidence, ids=ids, task_id=task_id)
+    terminal_status = settle_terminal_task_status(store, ids, task_id)
+    if terminal_status == statuses.BLOCKED:
+        publish_dag_final_outputs(store=store, evidence=evidence, ids=ids, task_id=task_id)
+    return is_converged(store, task_id)
+
+
+def publish_dag_final_outputs(*, store, evidence, ids, task_id: str, cleanup: dict | None = None) -> dict | None:
+    """Publish product_findings, host final outputs, and product_research_report for DAG tasks."""
+    if evidence is None:
+        return None
+    reg = registration(store, task_id)
+    orders = [row.record for row in store.list_work_orders(task_id)]
+    has_chain_or_poc = any(
+        w.expert_id in ('chain_analyst', 'poc_author', 'report_writer') and w.status == statuses.COMPLETED
+        for w in orders
+    )
+    if reg is None and not has_port_bus(store, task_id) and not has_chain_or_poc and not orders:
+        return None
+    findings_doc = _publish_task_findings(store, evidence, ids, task_id, registered=reg is not None)
+    if findings_doc is None:
+        return None
+    from plumb.kernel.port_publication import export_and_record_zero_days
+
+    export_and_record_zero_days(store, evidence, ids, task_id)
+    with store.transaction() as tx:
+        should_project_final = reg is not None or int(findings_doc.get('finding_count', 0)) > 0
+        if should_project_final:
+            _publish_host_final_output(tx, ids, task_id, registered=reg is not None)
+
+        from plumb.workflow.report_cleanup import recorded_cleanup
+
+        cleanup_info = recorded_cleanup(tx, evidence, task_id, cleanup)
+        report = _build_dag_report(tx, task_id)
+        report['cleanup'] = cleanup_info
+        report['open_items'] = list(dict.fromkeys((*report['open_items'], *cleanup_info.get('open_items', ()))))
+        report['cleanup_complete'] = cleanup_info['cleanup_confirmed'] is True
+        constrained_info = _maybe_materialize_constrained_report(tx, ids, task_id, report)
+        if constrained_info is not None:
+            report['constrained_report'] = constrained_info
+        if reg is None:
+            return read_product_findings(tx, task_id)
+        prior = latest_source_report(tx, evidence, task_id, kind='product_research_report')
+        if prior and {k: v for k, v in prior.items() if k != 'artifact_refs'} == report:
+            return prior
+        return publish_source_report(
+            tx, evidence, ids, task_id, report, _report_artifacts(report), kind='product_research_report',
+        )
+
+
+def _publish_task_findings(store, evidence, ids, task_id, *, registered):
+    from plumb.kernel.publication_status import publication_source_basis, record_publication_diagnostic
+
+    basis = publication_source_basis(store, task_id)
+    try:
+        return publish_product_findings(store=store, evidence=evidence, task_id=task_id)
+    except Exception as error:
+        # Record this boundary before assembling the final report, which has its own failure modes.
+        record_publication_diagnostic(store, ids, task_id, basis, status='failed', reason=str(error),
+                                      diagnostics=[{'code': type(error).__name__, 'reason': str(error)}])
+        expected = (OSError, UnicodeError, json.JSONDecodeError, csv.Error, ProductFindingsError)
+        if registered or not isinstance(error, expected):
+            raise
+        return None
+
+
+def _publish_host_final_output(store, ids, task_id, *, registered):
+    try:
+        final_output = publish_final_product_outputs(store=store, task_id=task_id)
+        final_issue = ''
+    except (ProductFinalOutputError, OSError) as error:
+        final_output = None
+        final_issue = str(error)
+    prior = next(iter(reversed(store.list_events(task_id, kinds=(FINAL_OUTPUT_EVENT,)))), None)
+    status = 'published' if not final_issue else ('failed' if registered else 'skipped')
+    payload = {'status': status, 'reason': final_issue, 'result': final_output}
+    if prior is None or any(prior.get(key) != value for key, value in payload.items()):
+        store.append_event(ids.mint('evt'), {
+            'task_id': task_id, 'kind': FINAL_OUTPUT_EVENT, 'simulation': True, **payload,
+        })
+
+
+def read_dag_research(*, store, evidence, task_id: str) -> dict | None:
+    """Read live + published Dynamic DAG research state for ``task_id``."""
+    if registration(store, task_id) is None:
+        return None
+    from plumb.workflow.report_cleanup import recorded_cleanup
+
+    live = _build_dag_report(store, task_id)
+    cleanup = recorded_cleanup(store, evidence, task_id)
+    live.update(cleanup=cleanup, cleanup_complete=cleanup['cleanup_confirmed'] is True)
+    live['open_items'] = list(dict.fromkeys((*live['open_items'], *cleanup.get('open_items', ()))))
+    report = latest_source_report(store, evidence, task_id, kind='product_research_report') if evidence else None
+    if report is None:
+        return live
+    current = all(report.get(k) == v for k, v in live.items() if k != 'open_items')
+    return {
+        **report,
+        **live,
+        'artifacts_current': current,
+    }
+
+
+def _build_dag_report(store, task_id: str) -> dict:
+    from plumb.workflow.conductor.convergence import is_converged
+    from plumb.workflow.conductor.report import stop_reason
+
+    reg = registration(store, task_id) or {}
+    task = store.load_task(task_id).record
+    manifest = reg.get('manifest') or {'artifacts': [], 'inputs': []}
+    packets = list_packets(store, task_id)
+    ledger_rows = [
+        body for _rid, body, _rev in store._repo.list_collection('vuln_ledger', task_id=task_id)
+    ]
+    from plumb.kernel.external_input import work_external_input_scope
+    from plumb.kernel.report_closure import report_state
+    from plumb.kernel.research_contract import enabled as research_contract_enabled
+    from plumb.workflow.conductor.goal_acceptance import goal_summary
+
+    orders = [row.record for row in store.list_work_orders(task_id)]
+    deliveries = []
+    stages = []
+    report_closure = report_state(store, task_id)
+    formal_report_delivery_id = report_closure.get('delivery_id')
+    formal_report_review_status = report_closure['status']
+    for index, order in enumerate(orders):
+        if order.exit_review_for:
+            continue
+        accepted = accepted_delivery(store, order)
+        all_delivs = store.list_deliveries_for_work_order(order.work_order_id)
+        latest_deliv = all_delivs[-1] if all_delivs else None
+        latest_disp = str((latest_deliv or {}).get('disposition') or 'none')
+        archived_count = len((latest_deliv or {}).get('artifacts') or ())
+        accepted_count = len((accepted or {}).get('artifacts') or ()) if accepted else 0
+        if accepted is not None:
+            partial_usability = 'accepted'
+        elif latest_disp == 'partial' and archived_count > 0:
+            partial_usability = 'archived_unaccepted'
+        else:
+            partial_usability = 'none'
+        dep_scope = ''
+        if order.status == statuses.WAITING and order.waiting_for == 'external_input':
+            dep_scope = work_external_input_scope(store, task_id, order.work_order_id).get('dependency_scope', '')
+        deliveries.append({
+            'work_order_id': order.work_order_id,
+            'expert_id': order.expert_id,
+            'stage': order.research_stage or 'dag',
+            'status': order.status,
+            'waiting_for': order.waiting_for,
+            'dependency_scope': dep_scope,
+            'delivery_id': accepted['delivery_id'] if accepted else None,
+            'session_id': accepted['session_id'] if accepted else None,
+            'latest_delivery_id': latest_deliv.get('delivery_id') if latest_deliv else None,
+            'latest_delivery_status': latest_disp,
+            'semantic_accepted': accepted is not None,
+            'archived_artifact_count': archived_count,
+            'accepted_artifact_count': accepted_count,
+            'partial_artifact_usability': partial_usability,
+            'output': accepted.get('output') if accepted else None,
+            'reason': latest_deliv['reason'] if latest_deliv else 'No Delivery was submitted.',
+        })
+        stages.append({
+            'index': index,
+            'stage': order.expert_id,
+            'module': order.work_order_id,
+            'cycle': current_dag_epoch(store, task_id),
+            'status': order.status,
+        })
+
+    final_event = next(
+        (ev for ev in reversed(store.list_events(task_id, kinds=(FINAL_OUTPUT_EVENT,)))),
+        None,
+    )
+    final_result = final_event.get('result', {}) if final_event else {}
+    final_output = {
+        'status': final_event.get('status', 'absent') if final_event else 'absent',
+        'reason': final_event.get('reason', '') if final_event else '',
+        'result': final_result if isinstance(final_result, dict) else {},
+        'finding_count': final_result.get('finding_count', 0) if isinstance(final_result, dict) else 0,
+    }
+    complete = task.status == statuses.COMPLETED or is_converged(store, task_id)
+    from plumb.workflow.constrained_state import blocking_state
+
+    responsibilities = blocking_state(store, task_id)
+    current_blockers = [
+        f"{row['work_order_id'] or 'task'} [{row['category']}/{row['code']}] "
+        f"({row['owner']}): {row['reason']}"
+        for row in responsibilities['current_blockers']
+    ]
+    open_items = list(current_blockers)
+    if final_output['status'] == 'failed':
+        open_items.append(f"Final output publication failed: {final_output['reason'] or 'unknown reason'}")
+    if not complete:
+        if reason := stop_reason(store, task_id):
+            open_items.append(reason)
+
+    conclusions = [
+        {
+            'candidate_id': row.get('point_id') or row.get('vuln_key', ''),
+            'verdict': row.get('state', 'STATIC_CANDIDATE'),
+            'question': row.get('target_ref', ''),
+            'independent': row.get('state') in ('INDEPENDENTLY_CONFIRMED', 'REFUTED'),
+        }
+        for row in ledger_rows
+    ]
+    latest_audit = None
+    for dec in reversed(store.list_decisions(task_id)):
+        if isinstance(dec.get('convergence_audit'), dict):
+            latest_audit = dict(dec['convergence_audit'])
+            break
+    is_independently_reviewed_formal = report_closure['reviewed']
+    is_author_accepted_formal = formal_report_review_status == 'author_accepted_unreviewed'
+    goal_status = goal_summary(store, task_id)
+    closure_contract = {
+        'frozen_research_contract': 'research-start-v1' if research_contract_enabled(store, task_id) else 'legacy',
+        'docs13_target_orchestration_policy': 'research-completion-v1',
+        'report_kind': (
+            'formal_reviewed_report'
+            if is_independently_reviewed_formal
+            else ('formal_report_unreviewed' if is_author_accepted_formal else 'host_constrained_snapshot')
+        ),
+        'acceptance_effect': (
+            'accepted_formal_report'
+            if is_independently_reviewed_formal
+            else ('author_accepted_only' if is_author_accepted_formal else 'none')
+        ),
+        'formal_report_writer_delivery_id': formal_report_delivery_id,
+        'formal_report_review_status': formal_report_review_status,
+        'formal_report_binding': report_closure,
+        'original_goal_achieved': bool(goal_status and goal_status['verified']),
+        'convergence_audit': latest_audit,
+    }
+    return {
+        'task_id': task_id,
+        'simulation': True,
+        'regime': 'DAG',
+        'requested_regime': reg.get('requested_regime', 'DAG'),
+        'max_cycles': reg.get('max_cycles', 1),
+        'epoch': current_dag_epoch(store, task_id),
+        'goal': task.goal,
+        'task_status': task.status,
+        'complete': complete,
+        'resolved': bool(conclusions) and all(
+            c['verdict'] not in ('STATIC_CANDIDATE', 'VERIFYING') for c in conclusions
+        ),
+        'artifacts': list(manifest.get('artifacts', ())),
+        'stages': stages,
+        'port_packets': [
+            {
+                'packet_id': p.packet_id,
+                'port_type': p.port_type,
+                'producer_expert_id': p.producer_expert_id,
+                'work_order_id': p.work_order_id,
+                'epoch': p.epoch,
+                'capabilities': list(p.capabilities),
+                'summary_meta': dict(p.summary_meta),
+            }
+            for p in packets
+        ],
+        'vuln_ledger': ledger_rows,
+        'candidates': ledger_rows,
+        'conclusions': conclusions,
+        'published_findings': read_product_findings(store, task_id),
+        'final_output': final_output,
+        'zero_day_outputs': _active_zero_day_outputs(store, task_id),
+        'expert_deliveries': deliveries,
+        'closure_contract': closure_contract,
+        'coverage_limits': LIMITS,
+        'current_blockers': responsibilities['current_blockers'],
+        'historical_work': responsibilities['historical_work'],
+        'historical_reviews': responsibilities['historical_reviews'],
+        'blockers': current_blockers,
+        'open_items': list(dict.fromkeys(open_items)),
+    }
+
+
+def _active_zero_day_outputs(store, task_id: str) -> dict:
+    events = store.list_events(task_id, kinds=('zero_day_exported', 'zero_day_retracted'))
+    active: dict[str, dict] = {}
+    output_root = ''
+    for ev in events:
+        if ev.get('output_root'):
+            output_root = str(ev['output_root'])
+        kind = ev.get('kind')
+        if kind == 'zero_day_exported':
+            for item in ev.get('findings') or ([ev] if ev.get('directory_path') else ()):
+                if isinstance(item, dict) and item.get('directory_path'):
+                    active[str(item['directory_path']).rstrip('/')] = dict(item)
+        elif kind == 'zero_day_retracted':
+            raw_dir = str(ev.get('directory_path', '')).rstrip('/')
+            active.pop(raw_dir, None)
+    rows = list(active.values())
+    return {
+        'finding_count': len(rows),
+        'output_root': output_root,
+        'findings': rows,
+    }
+
+
+def _maybe_materialize_constrained_report(tx, ids, task_id: str, report: dict) -> dict | None:
+    from plumb.workflow.constrained_report import materialize
+
+    return materialize(tx, ids, task_id, report)
+
+
+def _report_artifacts(report: dict) -> dict[str, str]:
+    lines = [
+        '# Dynamic DAG Research Report',
+        '',
+        f"Task: {report['task_id']} ({report['task_status']})",
+        f"Goal: {report['goal']}",
+        f"Epoch: {report.get('epoch', 1)} / {report.get('max_cycles', 1)}",
+        f"Complete: {report['complete']}",
+        f"Published findings: {report['published_findings'].get('finding_count', 0)}",
+        '',
+        '## Active Blackboard Packets',
+        *[
+            f"- {p['packet_id']} [{p['port_type']}] by {p['producer_expert_id']} ({p['work_order_id']})"
+            for p in report.get('port_packets', ())
+        ],
+        '',
+        '## Vulnerability Ledger',
+        *[
+            f"- {row.get('vuln_key') or row.get('qualified_point_id') or row.get('point_id', '')}: state={row.get('state')}"
+            for row in report.get('vuln_ledger', ())
+        ],
+    ]
+    payload = {
+        k: report[k]
+        for k in ('task_id', 'task_status', 'complete', 'epoch', 'conclusions', 'open_items')
+    }
+    poc_stub = (
+        '"""simulation: offline evidence summary."""\n'
+        'import json\n'
+        f'REPORT = json.loads({json.dumps(payload, ensure_ascii=False)!r})\n'
+    )
+    return {
+        'analysis_report.md': '\n'.join(lines) + '\n',
+        'poc/poc.py': poc_stub,
+    }

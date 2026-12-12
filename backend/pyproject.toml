@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plumb"
+version = "1.0.0"
+description = "Authorized-scope, real-deployment-verified, evidence-anchored multi-agent security research orchestration."
+readme = "../README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.13"
+keywords = ["security", "vulnerability-research", "multi-agent", "codex", "rce"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Exploit-Garbage/Plumb"
+Repository = "https://github.com/Exploit-Garbage/Plumb"
+Disclosures = "https://0day-rubbish.com/blog"
+
+[project.optional-dependencies]
+cli = ["prompt_toolkit>=3,<4", "rich>=13,<16"]
+lab = ["paramiko>=3.5,<5"]
+api = ["fastapi>=0.115", "uvicorn>=0.30"]
+
+[project.scripts]
+plumb = "plumb.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+plumb = [
+    "modules/knowledge/defaults.toml",
+    "modules/knowledge/README.md",
+    "modules/knowledge/content/**/*",
+]

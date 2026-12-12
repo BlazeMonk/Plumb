@@ -1,0 +1,162 @@
+/* Minimal styling for the control board (docs/06 §4 P3). One screen, no design system — legibility
+   over polish: cards for each section, a mono trail for ids, color only to flag verdicts. */
+:root {
+  --fg: #1b1f24;
+  --muted: #5a6472;
+  --line: #d7dce2;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --bad: #b62324;
+  --bg-card: #fbfcfd;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  color: var(--fg);
+}
+
+body {
+  margin: 0;
+  background: #f2f4f7;
+}
+
+.app {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 24px 20px 64px;
+}
+
+h1 {
+  font-size: 20px;
+  margin: 0 0 4px;
+}
+
+.subtle {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 0;
+}
+
+.card h2 {
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 0 0 12px;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+
+button {
+  font: inherit;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--ok);
+  border-color: var(--ok);
+  color: #fff;
+}
+
+button.danger {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+}
+
+.pill.ok {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.pill.warn {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.pill.bad {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.bar {
+  height: 8px;
+  background: #e6eaef;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.bar > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+}
+
+.error {
+  color: var(--bad);
+  font-size: 13px;
+}
+
+input[type='text'],
+textarea {
+  font: inherit;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.stack { display: grid; gap: 10px; }
+.stack label { display: block; font-size: 13px; }
+.stack label > input[type='text'], .stack label > textarea { margin-top: 4px; }
+.research-item { border-left: 2px solid var(--line); padding-left: 12px; margin: 12px 0; }
+.research-item p { margin: 8px 0; }
+.card h3 { font-size: 14px; margin: 16px 0 8px; }
+.card details { margin: 12px 0; }
+summary { cursor: pointer; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mono { overflow-wrap: anywhere; }
+li { margin: 5px 0; }
+a { color: #0969da; }
